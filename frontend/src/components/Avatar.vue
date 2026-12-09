@@ -9,6 +9,9 @@ const props = defineProps({
   // local /users/:name/avatar path. Used for remote actors whose avatar
   // URL points at another instance.
   src:      { type: String, default: null },
+  // False when the API already knows this local user has no avatar,
+  // so we skip the image request and show the initial straight away.
+  hasAvatar: { type: Boolean, default: true },
 })
 
 const sizes = { sm: '1.75rem', md: '2.5rem', lg: '4.5rem' }
@@ -30,6 +33,8 @@ const avatarUrl = computed(() => {
 
   // Explicit src always wins (used for remote actors).
   if (props.src) return props.src
+
+  if (!props.hasAvatar) return null
 
   const u = (props.username || '').replace(/^@/, '')
   // Local users only. Remote users need the src prop.

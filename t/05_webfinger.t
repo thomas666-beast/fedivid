@@ -7,8 +7,8 @@ use FediVid;
 use lib "$FindBin::Bin/lib";
 use TestDB qw(setup_test_db);
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
+# local $ENV{FEDIVID_DATABASE_URL} =
+#     'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 
 my $t  = Test::Mojo->new('FediVid');
 my $pg = setup_test_db($t->app);

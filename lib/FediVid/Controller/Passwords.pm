@@ -1,74 +1,68 @@
 package FediVid::Controller::Passwords;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
 use FediVid::Password qw(hash_password check_password);
-use FediVid::Signature qw(verify_request verify_digest);
+use FediVid::RateLimit qw(check_rate);
+use FediVid::Controller::Sessions;
 
 sub update ($c) {
     my $username = $c->param('username');
     my $db       = $c->pg->db;
 
-    my $user = $db->query(
-        'SELECT password_hash, public_key_pem FROM users WHERE username = ?',
-        $username
-    )->hash;
-    return $c->render(json => { error => 'not_found' }, status => 404)
-        unless $user;
+    # Must be signed in as the account being changed.
+    my $session_user = FediVid::Controller::Sessions::_current_user($c);
+    return $c->render(json => { error => 'unauthorized' }, status => 401)
+        unless $session_user;
+    return $c->render(json => { error => 'forbidden' }, status => 403)
+        unless $session_user eq $username;
 
-    my $body = $c->req->json // {};
-    my $new_password = $body->{new_password} // '';
-    my $old_password = $body->{old_password};
+    my $body = $c->req->json;
+    $body = {} unless ref $body eq 'HASH';
+    my $current = $body->{current_password};
+    my $new     = $body->{new_password};
 
-    unless (length $new_password && length($new_password) >= 8) {
-        return $c->render(json => {
-            error => 'weak_password',
-            detail => 'must be at least 8 characters',
-        }, status => 400);
-    }
-
-    # Authorize: either a valid signature from the same user's key,
-    # or the current password (if one is set).
-    my $authed = 0;
-    my $reason = 'not authorized';
-
-    if ($user->{password_hash}) {
-        if (defined $old_password && check_password($old_password, $user->{password_hash})) {
-            $authed = 1;
-        } else {
-            $reason = 'wrong old password';
-        }
-    } else {
-        my $auth = $c->req->headers->header('Authorization') // '';
-        my ($key_id) = $auth =~ /keyId="([^"]+)"/;
-        if ($key_id) {
-            my $base   = $c->config('scheme') . '://' . $c->config('domain');
-            my $expect = "$base/users/$username";
-            (my $key_actor = $key_id) =~ s/#.*\z//;
-            if ($key_actor eq $expect) {
-                my ($sig_ok) = verify_request($c->req, $user->{public_key_pem});
-                my ($dig_ok) = verify_digest($c->req);
-                if ($sig_ok && $dig_ok) {
-                    $authed = 1;
-                } else {
-                    $reason = 'signature invalid';
-                }
-            } else {
-                $reason = 'keyId mismatch';
-            }
-        } else {
-            $reason = 'no Authorization header and no existing password';
-        }
-    }
+    return $c->render(json => { error => 'missing_fields' }, status => 400)
+        unless defined $current && defined $new
+            && !ref $current && !ref $new
+            && length $current && length $new;
 
     return $c->render(json => {
-        error  => 'unauthorized',
-        detail => $reason,
-    }, status => 401) unless $authed;
+        error   => 'weak_password',
+        message => 'Password must be at least 8 characters',
+    }, status => 400) if length($new) < 8;
 
-    my $hash = hash_password($new_password);
+    return $c->render(json => {
+        error   => 'password_too_long',
+        message => 'Password must be at most 256 characters',
+    }, status => 400) if length($new) > 256;
+
+    # Someone holding a stolen session must not be able to guess the old password freely.
+    unless ($ENV{FEDIVID_RATE_LIMIT_DISABLED}) {
+        my ($ok, $retry) = check_rate($db, "password:$username", 5, 900);
+        unless ($ok) {
+            $c->res->headers->header('Retry-After' => $retry);
+            return $c->render(json => {
+                error       => 'rate_limited',
+                retry_after => $retry,
+            }, status => 429);
+        }
+    }
+
+    my $user = $db->query(
+        'SELECT password_hash FROM users WHERE username = ?', $username
+    )->hash;
+
+    # 403, not 401: the frontend may treat 401 as "logged out".
+    return $c->render(json => { error => 'wrong_password' }, status => 403)
+        unless $user && check_password($current, $user->{password_hash} // '');
+
     $db->query(
         'UPDATE users SET password_hash = ? WHERE username = ?',
-        $hash, $username
+        hash_password($new), $username
     );
+
+    # Sign out every other device, keep this one signed in.
+    FediVid::Controller::Sessions::revoke_all($db, $username);
+    FediVid::Controller::Sessions::issue($c, $username);
 
     $c->render(json => { ok => 1 });
 }

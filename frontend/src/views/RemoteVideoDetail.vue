@@ -16,6 +16,11 @@ const me = ref(null)
 const boosted = ref(false)
 const boostBusy = ref(false)
 
+const remoteLink = computed(() => {
+  const u = video.value?.object_id || ''
+  return /^https?:\/\//i.test(u) ? u : null
+})
+
 // Convert remote_actor URL to display handle and link
 // "http://localhost:3000/users/alice" → { display: "alice@localhost:3000", link: "/remote/alice@localhost:3000" }
 const authorInfo = computed(() => {
@@ -149,7 +154,7 @@ watch(() => route.params.id, load)
               <Icon name="send" :size="14" /> Share
             </button>
 
-            <a :href="video.remote_actor" target="_blank" rel="noopener" class="btn btn-sm">
+            <a v-if="remoteLink" :href="remoteLink" target="_blank" rel="noopener" class="btn btn-sm">
               View on remote
             </a>
           </div>

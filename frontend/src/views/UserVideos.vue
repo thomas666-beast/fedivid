@@ -8,10 +8,20 @@ import Icon from '../components/Icon.vue'
 import { fmtCount } from '../utils/format'
 
 import { useInfiniteScroll } from '../composables/useInfiniteScroll'
+import { useStatusPolling } from '../composables/useStatusPolling'
 
 const props = defineProps({ username: String })
 
+const items = ref([])
 const cursor = ref(null)
+const profile = ref(null)
+const me = ref(null)
+const loading = ref(false)
+const error = ref(null)
+const followBusy = ref(false)
+const myBoosts = ref(new Set())
+
+useStatusPolling(() => items.value)
 
 async function loadMore() {
   const data = await listVideos(props.username, cursor.value, 50)
@@ -21,14 +31,6 @@ async function loadMore() {
 }
 
 const { sentinel, loading: loadingMore, done, markReady } = useInfiniteScroll(loadMore)
-
-const items = ref([])
-const profile = ref(null)
-const me = ref(null)
-const loading = ref(false)
-const error = ref(null)
-const followBusy = ref(false)
-const myBoosts = ref(new Set())
 
 const isSelf = computed(() => me.value && me.value.username === props.username)
 const canFollow = computed(() => profile.value && me.value && !isSelf.value)

@@ -4,6 +4,9 @@ use Mojo::JSON qw(encode_json decode_json);
 use FediVid::Signature qw(verify_request verify_digest);
 use FediVid::RemoteActor;
 use FediVid::ActivityHandler;
+use FediVid::Signature qw(verify_request verify_digest signature_key_id);
+
+use constant PUBLIC_URI => 'https://www.w3.org/ns/activitystreams#Public';
 
 sub show ($c) {
     my $accept = $c->req->headers->header('Accept') // '';
@@ -76,12 +79,14 @@ sub outbox ($c) {
 
     my $base = $c->config('scheme') . '://' . $c->config('domain');
 
+    # Only public activities. Direct messages, follows and accepts are never listed.
     my $rows = $db->query(
         "SELECT activity FROM outbox_activities
           WHERE username = ?
+            AND activity::text LIKE '%' || ? || '%'
           ORDER BY published_at DESC
           LIMIT 50",
-        $username
+        $username, PUBLIC_URI
     )->hashes;
 
     my @items = map { decode_json($_->{activity}) } @$rows;
@@ -93,6 +98,42 @@ sub outbox ($c) {
         type           => 'OrderedCollection',
         totalItems     => scalar @items,
         orderedItems   => \@items,
+    }));
+}
+
+sub followers ($c) { return _collection($c, 'followers') }
+sub following ($c) { return _collection($c, 'following') }
+
+sub _collection ($c, $name) {
+    my %tables = (followers => 'followers', following => 'following');
+    my $table  = $tables{$name} or return $c->reply->not_found;
+
+    # Browsers keep getting the SPA page, as with the actor itself.
+    my $accept = $c->req->headers->header('Accept') // '';
+    if ($accept =~ m{text/html} && $accept !~ m{application/(activity\+json|ld\+json)}) {
+        return $c->reply->static('index.html');
+    }
+
+    my $username = $c->param('username');
+    my $db       = $c->pg->db;
+
+    my $exists = $db->query('SELECT 1 FROM users WHERE username = ?', $username)->array;
+    return $c->render(json => { error => 'not_found' }, status => 404)
+        unless $exists;
+
+    my $count = $db->query(
+        "SELECT COUNT(*) FROM $table WHERE local_user = ? AND accepted",
+        $username
+    )->array->[0];
+
+    my $base = $c->config('scheme') . '://' . $c->config('domain');
+
+    $c->res->headers->content_type('application/activity+json');
+    $c->render(data => encode_json({
+        '@context'  => 'https://www.w3.org/ns/activitystreams',
+        id          => "$base/users/$username/$name",
+        type        => 'OrderedCollection',
+        totalItems  => $count + 0,
     }));
 }
 
@@ -121,8 +162,8 @@ sub inbox ($c) {
         }
     }
 
-    my $auth = $c->req->headers->header('Authorization') // '';
-    my ($remote_key_id) = $auth =~ /keyId="([^"]+)"/;
+    # Accepts both the "Signature" header and "Authorization: Signature ...".
+    my $remote_key_id = signature_key_id($c->req);
     return $c->render(json => { error => 'missing_signature' }, status => 401)
         unless $remote_key_id;
 
@@ -136,6 +177,19 @@ sub inbox ($c) {
     my $public_pem = $actor->{publicKey}{publicKeyPem};
 
     my ($sig_ok, $sig_err) = verify_request($c->req, $public_pem);
+    unless ($sig_ok) {
+        # The remote may have rotated its key: refetch once, ignoring the 24h cache.
+        my ($fresh) = FediVid::RemoteActor::fetch(
+            $c->ua, $db, $remote_key_id, refresh => 1
+        );
+        my $fresh_pem = $fresh && ref $fresh->{publicKey} eq 'HASH'
+            ? $fresh->{publicKey}{publicKeyPem}
+            : undef;
+        if ($fresh_pem && $fresh_pem ne $public_pem) {
+            $actor = $fresh;
+            ($sig_ok, $sig_err) = verify_request($c->req, $fresh_pem);
+        }
+    }
     return $c->render(
         json   => { error => 'invalid_signature', detail => $sig_err },
         status => 401,
@@ -189,11 +243,23 @@ sub inbox ($c) {
     );
 
     if (!$handled) {
-        $c->app->log->warn("activity rejected: $handle_err");
+        $c->app->log->warn("activity rejected: " . ($handle_err // 'unknown'));
     }
 
     $c->res->headers->content_type('application/activity+json');
     $c->render(json => { status => 'accepted' }, status => 202);
+}
+
+# keyId from the "Signature" header, or from "Authorization: Signature ...".
+sub _signature_key_id ($req) {
+    my $raw = $req->headers->header('Signature');
+    unless (defined $raw && length $raw) {
+        my $auth = $req->headers->header('Authorization') // '';
+        ($raw) = $auth =~ m{\ASignature\s+(.+)\z}is;
+    }
+    return undef unless defined $raw;
+    my ($key_id) = $raw =~ /keyId="([^"]+)"/;
+    return $key_id;
 }
 
 1;

@@ -6,6 +6,8 @@ import { onMessage } from '../lib/messageBus'
 import { fmtTime } from '../utils/format'
 import Icon from '../components/Icon.vue'
 import Avatar from '../components/Avatar.vue'
+import { setActiveThread } from '../stores/messages'
+import { fmtBadge } from '../utils/format'
 
 const router = useRouter()
 const me = ref(null)
@@ -73,6 +75,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (unsubscribe) unsubscribe()
+  setActiveThread(null)
 })
 </script>
 
@@ -114,7 +117,7 @@ onBeforeUnmount(() => {
             </div>
             <p class="conv-preview">{{ c.last_body }}</p>
           </div>
-          <span v-if="c.unread" class="badge badge-accent">{{ c.unread }}</span>
+          <span v-if="c.unread" class="badge badge-accent">{{ fmtBadge(c.unread) }}</span>
         </RouterLink>
       </div>
 

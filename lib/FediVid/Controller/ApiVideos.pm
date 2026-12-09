@@ -1,6 +1,7 @@
 package FediVid::Controller::ApiVideos;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
 use FediVid::Auth qw(authenticate_as);
+use FediVid::ViewerLikes qw(attach_liked);
 
 sub index ($c) {
     my $username = $c->param('username');
@@ -12,7 +13,7 @@ sub index ($c) {
     my $db = $c->pg->db;
 
     my $exists = $db->query(
-        'SELECT 1 FROM users WHERE username = ?', $username
+        'SELECT 1 FROM users WHERE username = ? AND disabled_at IS NULL', $username
     )->array;
     return $c->render(json => { error => 'not_found' }, status => 404)
         unless $exists;
@@ -21,10 +22,11 @@ sub index ($c) {
 
     my ($cursor_time, $cursor_id) = _parse_cursor($cursor);
 
-    my $sql = 'SELECT id, title, description, activity_id, duration_seconds,
+    my $sql = 'SELECT id, username, title, description, activity_id, duration_seconds,
                       width, height, transcode_status, published_at, tags,
                       (SELECT COUNT(*) FROM likes WHERE video_id = videos.id) AS like_count,
-                      (SELECT COUNT(*) FROM comments WHERE video_id = videos.id) AS comment_count
+                      (SELECT COUNT(*) FROM comments WHERE video_actor = videos.activity_id) AS comment_count,
+                      (SELECT avatar_path IS NOT NULL FROM users WHERE username = videos.username) AS has_avatar
                  FROM videos
                 WHERE username = ?';
     my @params = ($username);
@@ -46,30 +48,9 @@ sub index ($c) {
         $next_cursor = "$last->{published_at}|$last->{id}";
     }
 
-    my @items = map {
-        {
-            source           => 'local',
-            id               => $_->{id} + 0,
-            username         => $username,
-            title            => $_->{title},
-            description      => $_->{description} // '',
-            tags             => _tags_array($_->{tags}),
-            url              => $_->{activity_id},
-            hls_url          => $_->{transcode_status} eq 'ready'
-                ? "$base/users/$username/videos/$_->{id}/hls/master.m3u8"
-                : undef,
-            poster_url       => $_->{transcode_status} eq 'ready'
-                ? "$base/users/$username/videos/$_->{id}/hls/poster.jpg"
-                : undef,
-            duration         => $_->{duration_seconds} ? 0 + $_->{duration_seconds} : undef,
-            width            => $_->{width}  ? 0 + $_->{width}  : undef,
-            height           => $_->{height} ? 0 + $_->{height} : undef,
-            transcode_status => $_->{transcode_status},
-            published_at     => $_->{published_at},
-            like_count       => $_->{like_count} + 0,
-            comment_count    => $_->{comment_count} + 0,
-        }
-    } @$rows;
+    my @items = map { _item($_, $base) } @$rows;
+
+    attach_liked($c, $db, \@items);
 
     $c->render(json => {
         totalItems  => scalar @items,
@@ -86,51 +67,30 @@ sub show ($c) {
 
     my $db = $c->pg->db;
 
-    my $exists = $db->query(
-        'SELECT 1 FROM users WHERE username = ?', $username
-    )->array;
-    return $c->render(json => { error => 'not_found' }, status => 404)
-        unless $exists;
-
     my $v = $db->query(
         'SELECT id, username, title, description, activity_id, tags,
                 duration_seconds, width, height, transcode_status,
                 published_at,
                 (SELECT COUNT(*) FROM likes WHERE video_id = videos.id) AS like_count,
-                (SELECT COUNT(*) FROM comments WHERE video_id = videos.id) AS comment_count,
-                (SELECT COUNT(*) FROM announces WHERE object_url = videos.activity_id) AS boost_count
+                (SELECT COUNT(*) FROM comments WHERE video_actor = videos.activity_id) AS comment_count,
+                (SELECT COUNT(*) FROM announces WHERE object_url = videos.activity_id) AS boost_count,
+                (SELECT avatar_path IS NOT NULL FROM users WHERE username = videos.username) AS has_avatar
            FROM videos
-          WHERE id = ?',
-        $id
+          WHERE id = ?
+            AND username = ?
+            AND EXISTS (SELECT 1 FROM users u
+                         WHERE u.username = videos.username AND u.disabled_at IS NULL)',
+        $id, $username
     )->hash;
     return $c->render(json => { error => 'not_found' }, status => 404)
         unless $v;
 
-    my $base = $c->config('base_url');
+    my $item = _item($v, $c->config('base_url'));
+    $item->{boost_count} = $v->{boost_count} + 0;
 
-    $c->render(json => {
-        source           => 'local',
-        id               => $v->{id} + 0,
-        username         => $v->{username},
-        title            => $v->{title},
-        description      => $v->{description} // '',
-        tags             => _tags_array($v->{tags}),
-        url              => $v->{activity_id},
-        hls_url          => $v->{transcode_status} eq 'ready'
-            ? "$base/users/$v->{username}/videos/$v->{id}/hls/master.m3u8"
-            : undef,
-        poster_url       => $v->{transcode_status} eq 'ready'
-            ? "$base/users/$v->{username}/videos/$v->{id}/hls/poster.jpg"
-            : undef,
-        duration         => $v->{duration_seconds} ? 0 + $v->{duration_seconds} : undef,
-        width            => $v->{width}  ? 0 + $v->{width}  : undef,
-        height           => $v->{height} ? 0 + $v->{height} : undef,
-        transcode_status => $v->{transcode_status},
-        published_at     => $v->{published_at},
-        like_count       => $v->{like_count} + 0,
-        comment_count    => $v->{comment_count} + 0,
-        boost_count      => $v->{boost_count} + 0,
-    });
+    attach_liked($c, $db, [$item]);
+
+    $c->render(json => $item);
 }
 
 sub like ($c) {
@@ -150,6 +110,9 @@ sub like ($c) {
         error  => 'unauthorized',
         detail => $auth_err,
     }, status => 401) unless $authed;
+
+    return $c->render(json => { error => 'not_found' }, status => 404)
+        unless defined $video_id && $video_id =~ /^\d+$/;
 
     my $video = $db->query(
         'SELECT id FROM videos WHERE id = ?', $video_id
@@ -185,6 +148,9 @@ sub like_status ($c) {
     my $video_id = $c->param('id');
     my $db       = $c->pg->db;
 
+    return $c->render(json => { error => 'not_found' }, status => 404)
+        unless defined $video_id && $video_id =~ /^\d+$/;
+
     my $video = $db->query(
         'SELECT id FROM videos WHERE id = ?', $video_id
     )->hash;
@@ -208,6 +174,29 @@ sub like_status ($c) {
         count => $count + 0,
         liked => $is_liked ? 1 : 0,
     });
+}
+
+sub _item ($v, $base) {
+    my $ready = $v->{transcode_status} eq 'ready';
+    return {
+        source           => 'local',
+        id               => $v->{id} + 0,
+        username         => $v->{username},
+        title            => $v->{title},
+        description      => $v->{description} // '',
+        tags             => _tags_array($v->{tags}),
+        url              => $v->{activity_id},
+        hls_url          => $ready ? "$base/users/$v->{username}/videos/$v->{id}/hls/master.m3u8" : undef,
+        poster_url       => $ready ? "$base/users/$v->{username}/videos/$v->{id}/hls/poster.jpg"  : undef,
+        duration         => $v->{duration_seconds} ? 0 + $v->{duration_seconds} : undef,
+        width            => $v->{width}  ? 0 + $v->{width}  : undef,
+        height           => $v->{height} ? 0 + $v->{height} : undef,
+        transcode_status => $v->{transcode_status},
+        published_at     => $v->{published_at},
+        like_count       => $v->{like_count} + 0,
+        comment_count    => $v->{comment_count} + 0,
+        has_avatar       => $v->{has_avatar} ? 1 : 0,
+    };
 }
 
 sub _tags_array ($raw) {

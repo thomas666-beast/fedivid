@@ -1,6 +1,6 @@
 package FediVid::Auth;
 use Mojo::Base -strict, -signatures;
-use FediVid::Signature qw(verify_request verify_digest);
+use FediVid::Signature qw(verify_request verify_digest signature_key_id);
 
 use Exporter 'import';
 our @EXPORT_OK = qw(authenticate_as current_user current_user_required);
@@ -13,20 +13,16 @@ our @EXPORT_OK = qw(authenticate_as current_user current_user_required);
 #   - the session cookie identifies the same user, OR
 #   - the request is signed with the user's key (HTTP Signature)
 sub authenticate_as ($c, $user, $username = undef) {
-    # Some controllers know the username from a URL param; others pass it
-    # explicitly. Fall back to the param when not given.
     $username //= $c->param('username');
 
     my $session_user = current_user($c);
-    return (1, undef) if $session_user && $session_user eq $username;
+    return (1, undef)
+        if $session_user && defined $username && $session_user eq $username;
 
     return (0, 'user has no public key') unless $user->{public_key_pem};
 
-    my $auth = $c->req->headers->header('Authorization') // '';
-    return (0, 'missing Authorization header') unless $auth;
-
-    my ($key_id) = $auth =~ /keyId="([^"]+)"/;
-    return (0, 'missing keyId') unless $key_id;
+    my $key_id = signature_key_id($c->req);
+    return (0, 'missing Signature header') unless $key_id;
 
     my $base   = $c->config('base_url');
     my $expect = "$base/users/$username";
@@ -50,7 +46,6 @@ sub current_user ($c) {
 }
 
 # Returns the username of the session user, or dies if not logged in.
-# (Not used yet, but a natural helper for future controllers.)
 sub current_user_required ($c) {
     my $u = current_user($c);
     die "not authenticated\n" unless $u;

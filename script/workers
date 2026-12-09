@@ -1,0 +1,222 @@
+#!/usr/bin/env perl
+# Runs all FediVid background workers for one instance and keeps them alive.
+#
+#   perl script/workers NAME [--only transcode,delivery,poster] [--verbose]
+#
+# Output of every worker is shown with a [name] prefix. A worker that exits
+# is restarted (waiting 2s, doubling up to 60s if it keeps failing quickly).
+# Ctrl+C or SIGTERM stops everything, including child processes such as ffmpeg.
+use strict;
+use warnings;
+use FindBin;
+use Cwd qw(abs_path);
+
+my ($ROOT, $DIR);
+BEGIN {
+    $ROOT = abs_path("$FindBin::Bin/..");
+    $DIR  = $ENV{FEDIVID_INSTANCES_DIR} // "$ROOT/instances";
+    if (-d "$ROOT/local/lib/perl5") {
+        unshift @INC, "$ROOT/local/lib/perl5";
+        $ENV{PERL5LIB} = "$ROOT/local/lib/perl5" . (length($ENV{PERL5LIB} // '') ? ":$ENV{PERL5LIB}" : '')
+            unless ($ENV{PERL5LIB} // '') =~ m{\Q$ROOT\E/local/lib/perl5};
+        $ENV{PATH} = "$ROOT/local/bin:" . ($ENV{PATH} // '')
+            unless ($ENV{PATH} // '') =~ m{\Q$ROOT\E/local/bin};
+    }
+}
+
+use Mojo::Base -strict, -signatures;
+use Getopt::Long qw(GetOptionsFromArray);
+use IO::Select;
+use POSIX qw(:sys_wait_h);
+
+my %SCRIPT = (
+    transcode => 'transcode_worker.pl',
+    delivery  => 'delivery_worker.pl',
+    poster    => 'poster_worker.pl',
+);
+
+# ---- arguments ----
+my ($only, $verbose, $help);
+GetOptionsFromArray(\@ARGV, 'only=s' => \$only, 'verbose' => \$verbose, 'help|h' => \$help)
+    or usage(1);
+usage(0) if $help;
+my $name = shift @ARGV;
+usage(1) unless defined $name;
+die "unexpected arguments: @ARGV\n" if @ARGV;
+die "instance name must match [a-z][a-z0-9_]{0,23}\n" unless $name =~ /\A[a-z][a-z0-9_]{0,23}\z/;
+
+my @names = defined $only ? grep { length } split(/,/, $only) : qw(transcode delivery poster);
+die "no workers selected\n" unless @names;
+for my $n (@names) {
+    die "unknown worker '$n' (choose from: " . join(', ', sort keys %SCRIPT) . ")\n" unless $SCRIPT{$n};
+    die "missing script/$SCRIPT{$n}\n" unless -f "$ROOT/script/$SCRIPT{$n}";
+}
+
+# ---- instance environment ----
+my $env_file = "$DIR/$name.env";
+die "instance '$name' not found ($env_file)\n" unless -f $env_file;
+{
+    open my $fh, '<', $env_file or die "cannot read $env_file: $!\n";
+    while (my $line = <$fh>) {
+        chomp $line;
+        $line =~ s/\r\z//;
+        next if $line =~ /\A\s*(?:#|\z)/;
+        $line =~ s/\A\s*export\s+//;
+        unless ($line =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*\z/) {
+            warn "$env_file line $.: ignored (not KEY=value)\n";
+            next;
+        }
+        my ($k, $v) = ($1, $2);
+        if    ($v =~ /\A"(.*)"\z/s) { ($v = $1) =~ s/\\(["\\\$`])/$1/g }
+        elsif ($v =~ /\A'(.*)'\z/s) { $v = $1 }
+        $ENV{$k} = $v;
+    }
+    close $fh;
+}
+die "$env_file: FEDIVID_DATABASE_URL is missing\n" unless length($ENV{FEDIVID_DATABASE_URL} // '');
+chdir $ROOT or die "cannot chdir to $ROOT: $!\n";
+
+# ---- supervisor ----
+$| = 1;
+my $width = 0;
+for (@names) { $width = length $_ if length $_ > $width }
+
+my $select   = IO::Select->new;
+my $stopping = 0;
+my (%kid, %pid_of, %by_fh, %state);   # pid => info, name => pid, fileno => info, name => restart state
+
+$SIG{INT}  = sub { $stopping = 1 };
+$SIG{TERM} = sub { $stopping = 1 };
+$SIG{PIPE} = 'IGNORE';
+
+sub say_tag ($tag, $text) { printf "[%-*s] %s\n", $width, $tag, $text }
+
+sub spawn ($worker) {
+    pipe(my $reader, my $writer) or die "pipe: $!\n";
+    my $pid = fork;
+    die "fork: $!\n" unless defined $pid;
+
+    if (!$pid) {
+        close $reader;
+        setpgrp(0, 0);                       # own process group, so we can stop ffmpeg etc. too
+        open STDIN,  '<',  '/dev/null';
+        open STDOUT, '>&', $writer or POSIX::_exit(126);
+        open STDERR, '>&', $writer or POSIX::_exit(126);
+        close $writer;
+        # Workers print to a pipe; make their output unbuffered so it shows up at once.
+        my $runner = 'select(STDERR); $| = 1; select(STDOUT); $| = 1; '
+                   . 'my $s = shift; $0 = $s; do $s; die $@ if $@;';
+        my @cmd = ($^X, '-e', $runner, "$ROOT/script/$SCRIPT{$worker}", '--loop', ($verbose ? '--verbose' : ()));
+        exec { $cmd[0] } @cmd or do { print STDERR "exec failed: $!\n"; POSIX::_exit(127) };
+    }
+
+    close $writer;
+    my $info = { name => $worker, pid => $pid, fh => $reader, buf => '', started => time };
+    $kid{$pid}            = $info;
+    $pid_of{$worker}      = $pid;
+    $by_fh{ fileno $reader } = $info;
+    $select->add($reader);
+    say_tag($worker, "started (pid $pid)");
+}
+
+sub flush_lines ($info, $final = 0) {
+    while ($info->{buf} =~ s/\A([^\n]*)\n//) { say_tag($info->{name}, $1) }
+    if ($final && length $info->{buf}) { say_tag($info->{name}, $info->{buf}); $info->{buf} = '' }
+}
+
+# Reads one chunk. Returns the number of bytes read (0 at end of file).
+sub drain ($fh) {
+    my $info = $by_fh{ fileno $fh } or return 0;
+    my $n = sysread($fh, my $chunk, 8192);
+    if (!defined $n) { return 0 }
+    if ($n == 0) {
+        $select->remove($fh);
+        flush_lines($info, 1);
+        return 0;
+    }
+    $info->{buf} .= $chunk;
+    flush_lines($info);
+    return $n;
+}
+
+sub close_kid ($info) {
+    my $fh = $info->{fh};
+    for (1 .. 50) {
+        last unless IO::Select->new($fh)->can_read(0);
+        last unless drain($fh);
+    }
+    flush_lines($info, 1);
+    $select->remove($fh);
+    delete $by_fh{ fileno $fh };
+    close $fh;
+}
+
+sub reap () {
+    while ((my $pid = waitpid(-1, WNOHANG)) > 0) {
+        my $info = delete $kid{$pid} or next;
+        my $status = $?;
+        delete $pid_of{ $info->{name} };
+        close_kid($info);
+
+        my $how = ($status & 127) ? 'killed by signal ' . ($status & 127) : 'exited with code ' . ($status >> 8);
+        next if $stopping;
+
+        my $st  = $state{ $info->{name} };
+        my $ran = time - $info->{started};
+        $st->{delay} = $ran >= 60 ? 2 : ($st->{delay} * 2 > 60 ? 60 : $st->{delay} * 2);
+        $st->{next}  = time + $st->{delay};
+        say_tag($info->{name}, "$how after ${ran}s, restarting in $st->{delay}s");
+    }
+}
+
+print "FediVid workers for '$name' (" . ($ENV{FEDIVID_BASE_URL} // 'no base url') . "): @names\n";
+print "Press Ctrl+C to stop.\n\n";
+
+for my $w (@names) {
+    $state{$w} = { delay => 1, next => 0 };
+    spawn($w);
+}
+
+while (!$stopping) {
+    if ($select->count) {
+        drain($_) for $select->can_read(1);
+    }
+    else {
+        select(undef, undef, undef, 0.5);
+    }
+    reap();
+    for my $w (@names) {
+        next if $stopping || $pid_of{$w};
+        spawn($w) if time >= $state{$w}{next};
+    }
+}
+
+# ---- shutdown ----
+print "\nStopping workers...\n";
+kill 'TERM', map { -$_ } keys %kid;          # the whole process group of each worker
+my $deadline = time + 15;
+while (%kid && time < $deadline) {
+    drain($_) for $select->can_read(0.2);
+    reap();
+}
+if (%kid) {
+    say_tag('workers', "forcing " . scalar(keys %kid) . " worker(s) to stop");
+    kill 'KILL', map { -$_ } keys %kid;
+    sleep 1;
+    reap();
+}
+print "All workers stopped.\n";
+exit 0;
+
+sub usage ($code) {
+    print <<'USAGE';
+Usage: perl script/workers NAME [options]
+
+Runs the transcode, delivery and poster workers of an instance (instances/NAME.env).
+
+  --only LIST   run only some workers, e.g. --only delivery,poster
+  --verbose     pass --verbose to the workers
+  --help        this text
+USAGE
+    exit $code;
+}

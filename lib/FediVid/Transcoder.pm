@@ -2,12 +2,20 @@ package FediVid::Transcoder;
 use Mojo::Base -strict, -signatures;
 use Mojo::File qw(path);
 use File::Path qw(make_path);
+use FediVid::Proc qw(run_cmd);
+use FediVid::VideoProbe qw(probe_video);
 
 use Exporter 'import';
 our @EXPORT_OK = qw(transcode);
 
 sub transcode ($input, $out_dir) {
     return (undef, 'input does not exist') unless -f $input;
+
+    # Re-check the file even if the upload code already did.
+    my ($info, $probe_err) = probe_video($input);
+    return (undef, "rejected: $probe_err") unless $info;
+
+    my $timeout = $ENV{FEDIVID_TRANSCODE_TIMEOUT} // 3600;
 
     _faststart($input);
 
@@ -28,6 +36,7 @@ sub transcode ($input, $out_dir) {
 
         my @cmd = (
             'ffmpeg', '-y', '-loglevel', 'error',
+            '-protocol_whitelist', 'file',
             '-i', $input,
             '-vf', $vf,
             '-c:a', 'aac', '-ar', '48000', '-b:a', '128k',
@@ -40,11 +49,11 @@ sub transcode ($input, $out_dir) {
             $r_dir->child('index.m3u8')->to_string,
         );
 
-        my ($ok, $out) = _run(@cmd);
-        return (undef, "ffmpeg failed for $r->{name}: $out") unless $ok;
+        my ($exit, $out) = run_cmd($timeout, @cmd);
+        return (undef, "ffmpeg failed for $r->{name}: $out") unless $exit == 0;
     }
 
-    # Extract poster frame — best-effort, some very short clips may fail
+    # Extract poster frame, best-effort: some very short clips may fail.
     _extract_poster($input, $dir->to_string);
 
     my $master = $dir->child('master.m3u8');
@@ -65,6 +74,7 @@ sub _extract_poster ($input, $out_dir) {
 
     my @cmd = (
         'ffmpeg', '-y', '-loglevel', 'error',
+        '-protocol_whitelist', 'file',
         '-ss', '1',
         '-i', $input,
         '-frames:v', '1',
@@ -73,49 +83,29 @@ sub _extract_poster ($input, $out_dir) {
         $poster,
     );
 
-    my ($ok, $out) = _run(@cmd);
-    return ($ok ? $poster : undef, $ok ? undef : $out);
+    my ($exit, $out) = run_cmd(60, @cmd);
+    return ($exit == 0 ? $poster : undef, $exit == 0 ? undef : $out);
 }
 
 sub _faststart ($input) {
     return unless $input =~ /\.mp4\z/i;
 
     my $tmp = "$input.faststart.tmp";
-    my $exit = system('ffmpeg', '-y', '-loglevel', 'error',
+    my ($exit) = run_cmd(600,
+        'ffmpeg', '-y', '-loglevel', 'error',
+        '-protocol_whitelist', 'file',
         '-i', $input,
         '-c', 'copy',
         '-movflags', 'faststart',
         '-f', 'mp4',
         $tmp,
     );
-    $exit >>= 8;
 
     if ($exit == 0 && -f $tmp && -s $tmp > 1000) {
         rename $tmp, $input;
     } else {
         unlink $tmp;
     }
-}
-
-# Run a command without going through a shell.
-# Returns (ok_boolean, combined_output_string).
-sub _run (@cmd) {
-    my $out = '';
-    my $pid = open my $fh, '-|';
-    if (!defined $pid) {
-        return (0, "fork failed: $!");
-    }
-    if ($pid == 0) {
-        open STDERR, '>&', \*STDOUT or die "dup stderr: $!";
-        exec @cmd or die "exec failed: $!";
-        exit 127;
-    }
-    while (my $line = <$fh>) {
-        $out .= $line;
-    }
-    close $fh;
-    my $exit = $? >> 8;
-    return ($exit == 0, $out);
 }
 
 1;

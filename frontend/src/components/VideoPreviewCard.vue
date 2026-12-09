@@ -1,9 +1,9 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import Avatar from './Avatar.vue'
-import { getSession, likeVideo, unlikeVideo, likeStatus, boost, unboost } from '../api'
+import { getSession, likeVideo, unlikeVideo, boost, unboost } from '../api'
 import { fmtCount } from '../utils/format'
 
 const props = defineProps({
@@ -15,13 +15,28 @@ const props = defineProps({
 const emit = defineEmits(['boost-toggled'])
 const posterFailed = ref(false)
 
+watch(() => props.video.poster_url, () => { posterFailed.value = false })
+
 const me = ref(null)
-const liked = ref(false)
+const liked = ref(!!props.video.liked)
 const likeCount = ref(props.video.like_count || 0)
 const boostCount = ref(props.video.boost_count || 0)
 const boostBusy = ref(false)
+const likeBusy = ref(false)
 const copied = ref(false)
 let copiedTimer = null
+
+// Keep in sync if the parent reloads or replaces the video object.
+watch(() => props.video.liked, (v) => { liked.value = !!v })
+watch(() => props.video.like_count, (v) => { likeCount.value = v || 0 })
+
+// Session is looked up only when the user acts, then cached.
+async function ensureMe() {
+  if (!me.value) {
+    try { me.value = await getSession() } catch { /* ignore */ }
+  }
+  return me.value
+}
 
 const videoLink = computed(() => {
   if (props.video.source === 'local' || !props.video.source) {
@@ -56,39 +71,38 @@ const durationLabel = computed(() => {
   return `${m}:${sec}`
 })
 
-onMounted(async () => {
-  me.value = await getSession()
-  if (!me.value) return
-  if (props.video.source === 'local' || !props.video.source) {
-    try {
-      const status = await likeStatus(me.value.username, props.video.id)
-      liked.value = !!status.liked
-      likeCount.value = status.count
-    } catch { /* ignore */ }
-  }
-})
-
 onBeforeUnmount(() => {
   if (copiedTimer) clearTimeout(copiedTimer)
 })
 
 async function toggleLike() {
-  if (!me.value) return
   if (props.video.source && props.video.source !== 'local') return
+  if (likeBusy.value) return
+  const user = await ensureMe()
+  if (!user) return
 
-  if (liked.value) {
-    liked.value = false
-    likeCount.value = Math.max(0, likeCount.value - 1)
-    try { await unlikeVideo(me.value.username, props.video.id) } catch { /* ignore */ }
-  } else {
-    liked.value = true
-    likeCount.value += 1
-    try { await likeVideo(me.value.username, props.video.id) } catch { /* ignore */ }
+  likeBusy.value = true
+  const wasLiked = liked.value
+  const prevCount = likeCount.value
+
+  // Optimistic update, rolled back if the request fails.
+  liked.value = !wasLiked
+  likeCount.value = wasLiked ? Math.max(0, prevCount - 1) : prevCount + 1
+  try {
+    if (wasLiked) await unlikeVideo(user.username, props.video.id)
+    else await likeVideo(user.username, props.video.id)
+  } catch {
+    liked.value = wasLiked
+    likeCount.value = prevCount
+  } finally {
+    likeBusy.value = false
   }
 }
 
 async function toggleBoost() {
-  if (!me.value || boostBusy.value) return
+  if (boostBusy.value) return
+  const user = await ensureMe()
+  if (!user) return
 
   boostBusy.value = true
 
@@ -102,7 +116,7 @@ async function toggleBoost() {
     boostCount.value = Math.max(0, boostCount.value - 1)
     emit('boost-toggled', { url: objectUrl, boosted: false })
     try {
-      await unboost(me.value.username, objectUrl)
+      await unboost(user.username, objectUrl)
     } catch {
       boostCount.value += 1
       emit('boost-toggled', { url: objectUrl, boosted: true })
@@ -111,7 +125,7 @@ async function toggleBoost() {
     boostCount.value += 1
     emit('boost-toggled', { url: objectUrl, boosted: true })
     try {
-      await boost(me.value.username, objectUrl)
+      await boost(user.username, objectUrl)
     } catch {
       boostCount.value = Math.max(0, boostCount.value - 1)
       emit('boost-toggled', { url: objectUrl, boosted: false })
@@ -151,7 +165,10 @@ async function share() {
         <Icon name="play" :size="48" />
       </div>
       <span v-if="durationLabel" class="vpc-duration">{{ durationLabel }}</span>
-      <span v-if="video.transcode_status !== 'ready'" class="vpc-status">
+      <span
+        v-if="video.transcode_status && video.transcode_status !== 'ready'"
+        class="vpc-status"
+      >
         {{ video.transcode_status }}
       </span>
     </RouterLink>
@@ -162,7 +179,7 @@ async function share() {
       </RouterLink>
 
       <div class="vpc-author">
-        <Avatar :username="username" size="sm" :src="video.author_icon || null" />
+        <Avatar :username="username" size="sm" :src="video.author_icon || null" :has-avatar="video.has_avatar !== false" />
         <RouterLink :to="authorLink" class="vpc-author-name">
           @{{ displayName }}
         </RouterLink>

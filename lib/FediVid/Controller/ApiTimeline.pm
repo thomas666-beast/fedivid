@@ -2,12 +2,23 @@ package FediVid::Controller::ApiTimeline;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
 use FediVid::Signature qw(verify_request verify_digest);
 use FediVid::Auth qw(authenticate_as);
+use FediVid::ViewerLikes qw(attach_liked);
+
+my $LOCAL_SELECT = 'SELECT id, username, title, description, activity_id, duration_seconds,
+                           width, height, transcode_status, published_at, tags,
+                           (SELECT COUNT(*) FROM likes WHERE video_id = videos.id) AS like_count,
+                           (SELECT COUNT(*) FROM comments WHERE video_actor = videos.activity_id) AS comment_count,
+                           (SELECT avatar_path IS NOT NULL FROM users WHERE username = videos.username) AS has_avatar
+                      FROM videos';
+
+my $NOT_DISABLED = 'NOT EXISTS (SELECT 1 FROM users u
+                                 WHERE u.username = videos.username
+                                   AND u.disabled_at IS NOT NULL)';
 
 sub index ($c) {
     my $username = $c->param('username');
     my $cursor   = $c->param('cursor');
-    my $limit    = $c->param('limit') // 50;
-    $limit = 50 unless $limit =~ /^\d+$/ && $limit >= 1 && $limit <= 100;
+    my $limit    = _limit($c);
 
     my $db = $c->pg->db;
 
@@ -41,197 +52,129 @@ sub index ($c) {
         }
     }
 
-    my ($cursor_time, $cursor_id) = _parse_cursor($cursor);
-
     my @items;
 
     my $local_usernames = [$username, @local_followed];
     my $ph = join(',', ('?') x @$local_usernames);
 
-    my $sql = "SELECT id, username, title, description, activity_id, duration_seconds,
-                      width, height, transcode_status, published_at, tags,
-                      (SELECT COUNT(*) FROM likes WHERE video_id = videos.id) AS like_count,
-                      (SELECT COUNT(*) FROM comments WHERE video_id = videos.id) AS comment_count
-                 FROM videos
-                WHERE username IN ($ph)";
+    my $sql    = "$LOCAL_SELECT WHERE username IN ($ph) AND $NOT_DISABLED";
     my @params = @$local_usernames;
 
-    if ($cursor_time) {
-        $sql .= ' AND (published_at, id) < (?, ?)';
-        push @params, $cursor_time, $cursor_id;
-    }
+    my ($lc, @lcp) = _cursor_clause($cursor, 'local');
+    if ($lc) { $sql .= " AND $lc"; push @params, @lcp; }
 
     $sql .= ' ORDER BY published_at DESC, id DESC LIMIT ?';
     push @params, $limit + 1;
 
-    my $local = $db->query($sql, @params)->hashes;
-
-    for my $v (@$local) {
-        push @items, {
-            source           => 'local',
-            id               => $v->{id} + 0,
-            username         => $v->{username},
-            title            => $v->{title},
-            description      => $v->{description} // '',
-            tags             => _tags_array($v->{tags}),
-            url              => $v->{activity_id},
-            hls_url          => $v->{transcode_status} eq 'ready'
-                ? "$base/users/$v->{username}/videos/$v->{id}/hls/master.m3u8"
-                : undef,
-            poster_url       => $v->{transcode_status} eq 'ready'
-                ? "$base/users/$v->{username}/videos/$v->{id}/hls/poster.jpg"
-                : undef,
-            duration         => $v->{duration_seconds} ? 0 + $v->{duration_seconds} : undef,
-            width            => $v->{width}  ? 0 + $v->{width}  : undef,
-            height           => $v->{height} ? 0 + $v->{height} : undef,
-            transcode_status => $v->{transcode_status},
-            published_at     => $v->{published_at},
-            like_count       => $v->{like_count} + 0,
-            comment_count    => $v->{comment_count} + 0,
-        };
-    }
+    push @items, map { _local_item($_, $base) } @{ $db->query($sql, @params)->hashes };
 
     if (@remote_followed) {
-        my $rp = join(',', ('?') x @remote_followed);
-        my $rsql = qq{
-            SELECT id, remote_actor, object_id, title, description,
-                   video_url, media_type, duration, width, height, published_at, poster_url, tags
-              FROM (
-                  SELECT DISTINCT ON (object_id)
-                         id, remote_actor, object_id, title, description,
-                         video_url, media_type, duration, width, height, published_at, poster_url, tags
-                    FROM remote_videos
-                   WHERE local_user = ?
-                     AND remote_actor IN ($rp)
-                   ORDER BY object_id, id
-              ) AS unique_remote
-        };
+        my $rp   = join(',', ('?') x @remote_followed);
+        my $rsql = _remote_sql("WHERE local_user = ? AND remote_actor IN ($rp)");
         my @rparams = ($username, @remote_followed);
 
-        if ($cursor_time) {
-            $rsql .= ' WHERE (published_at, id) < (?, ?)';
-            push @rparams, $cursor_time, $cursor_id;
-        }
+        my ($rc, @rcp) = _cursor_clause($cursor, 'remote');
+        if ($rc) { $rsql .= " WHERE $rc"; push @rparams, @rcp; }
 
-        $rsql .= ' ORDER BY published_at DESC NULLS LAST, id DESC LIMIT ?';
+        $rsql .= ' ORDER BY published_at DESC, id DESC LIMIT ?';
         push @rparams, $limit + 1;
 
-        my $remote = $db->query($rsql, @rparams)->hashes;
-
-        for my $v (@$remote) {
-            push @items, {
-                source           => 'remote',
-                id               => $v->{id} + 0,
-                username         => _short_actor($v->{remote_actor}),
-                remote_actor     => $v->{remote_actor},
-                title            => $v->{title} // '',
-                description      => $v->{description} // '',
-                tags             => _tags_array($v->{tags}),
-                url              => $v->{video_url},
-                hls_url          => undef,
-                poster_url       => $v->{poster_url},
-                duration         => $v->{duration} ? 0 + $v->{duration} : undef,
-                width            => $v->{width}    ? 0 + $v->{width}    : undef,
-                height           => $v->{height}   ? 0 + $v->{height}   : undef,
-                transcode_status => 'ready',
-                published_at     => $v->{published_at},
-                like_count       => 0,
-                comment_count    => 0,
-            };
-        }
+        push @items, map { _remote_item($_) } @{ $db->query($rsql, @rparams)->hashes };
     }
 
-    @items = sort {
-        my $a_key = $a->{published_at} // '';
-        my $b_key = $b->{published_at} // '';
-        $b_key cmp $a_key || $b->{id} <=> $a->{id}
-    } @items;
-
-    my $next_cursor;
-    if (@items > $limit) {
-        pop @items;
-        my $last = $items[-1];
-        $next_cursor = "$last->{published_at}|$last->{id}";
-    }
-
-    $c->render(json => {
-        totalItems  => scalar @items,
-        next_cursor => $next_cursor,
-        items       => \@items,
-    });
+    _finish($c, $db, \@items, $limit);
 }
 
 sub local ($c) {
     my $cursor = $c->param('cursor');
-    my $limit  = $c->param('limit') // 50;
-    my $tag    = $c->param('tag');
-
-    $limit = 50 unless $limit =~ /^\d+$/ && $limit >= 1 && $limit <= 100;
-    $tag = _normalize_tag($tag);
+    my $limit  = _limit($c);
+    my $tag    = _normalize_tag($c->param('tag'));
 
     my $db   = $c->pg->db;
     my $base = $c->config('base_url');
 
-    my ($cursor_time, $cursor_id) = _parse_cursor($cursor);
-
-    my $sql = 'SELECT id, username, title, description, activity_id, duration_seconds,
-                      width, height, transcode_status, published_at, tags,
-                      (SELECT COUNT(*) FROM likes WHERE video_id = videos.id) AS like_count,
-                      (SELECT COUNT(*) FROM comments WHERE video_id = videos.id) AS comment_count
-                 FROM videos';
+    my @wheres = ($NOT_DISABLED);
     my @params;
-    my @wheres;
 
     if ($tag) {
         push @wheres, '? = ANY(tags)';
         push @params, $tag;
     }
 
-    if ($cursor_time) {
-        push @wheres, '(published_at, id) < (?, ?)';
-        push @params, $cursor_time, $cursor_id;
-    }
+    my ($lc, @lcp) = _cursor_clause($cursor, 'local');
+    if ($lc) { push @wheres, $lc; push @params, @lcp; }
 
-    if (@wheres) {
-        $sql .= ' WHERE ' . join(' AND ', @wheres);
-    }
-
-    $sql .= ' ORDER BY published_at DESC, id DESC LIMIT ?';
+    my $sql = "$LOCAL_SELECT WHERE " . join(' AND ', @wheres)
+            . ' ORDER BY published_at DESC, id DESC LIMIT ?';
     push @params, $limit + 1;
 
-    my $rows = $db->query($sql, @params)->hashes;
+    my @items = map { _local_item($_, $base) } @{ $db->query($sql, @params)->hashes };
 
-    my $next_cursor;
-    if (@$rows > $limit) {
-        pop @$rows;
-        my $last = $rows->[-1];
-        $next_cursor = "$last->{published_at}|$last->{id}";
+    _finish($c, $db, \@items, $limit);
+}
+
+sub federated ($c) {
+    my $cursor = $c->param('cursor');
+    my $limit  = _limit($c);
+    my $tag    = _normalize_tag($c->param('tag'));
+
+    my $db   = $c->pg->db;
+    my $base = $c->config('base_url');
+
+    my @lwheres = ($NOT_DISABLED);
+    my @lparams;
+    my (@rwheres, @rparams);
+
+    if ($tag) {
+        push @lwheres, '? = ANY(tags)';
+        push @lparams, $tag;
+        push @rwheres, '? = ANY(tags)';
+        push @rparams, $tag;
     }
 
-    my @items = map {
-        {
-            source           => 'local',
-            id               => $_->{id} + 0,
-            username         => $_->{username},
-            title            => $_->{title},
-            description      => $_->{description} // '',
-            tags             => _tags_array($_->{tags}),
-            url              => $_->{activity_id},
-            hls_url          => $_->{transcode_status} eq 'ready'
-                ? "$base/users/$_->{username}/videos/$_->{id}/hls/master.m3u8"
-                : undef,
-            poster_url       => $_->{transcode_status} eq 'ready'
-                ? "$base/users/$_->{username}/videos/$_->{id}/hls/poster.jpg"
-                : undef,
-            duration         => $_->{duration_seconds} ? 0 + $_->{duration_seconds} : undef,
-            width            => $_->{width}  ? 0 + $_->{width}  : undef,
-            height           => $_->{height} ? 0 + $_->{height} : undef,
-            transcode_status => $_->{transcode_status},
-            published_at     => $_->{published_at},
-            like_count       => $_->{like_count} + 0,
-            comment_count    => $_->{comment_count} + 0,
-        }
-    } @$rows;
+    my ($lc, @lcp) = _cursor_clause($cursor, 'local');
+    if ($lc) { push @lwheres, $lc; push @lparams, @lcp; }
+
+    my ($rc, @rcp) = _cursor_clause($cursor, 'remote');
+    if ($rc) { push @rwheres, $rc; push @rparams, @rcp; }
+
+    my $lsql = "$LOCAL_SELECT WHERE " . join(' AND ', @lwheres)
+             . ' ORDER BY published_at DESC, id DESC LIMIT ?';
+    push @lparams, $limit + 1;
+
+    my $rsql = _remote_sql('');
+    $rsql .= ' WHERE ' . join(' AND ', @rwheres) if @rwheres;
+    $rsql .= ' ORDER BY published_at DESC, id DESC LIMIT ?';
+    push @rparams, $limit + 1;
+
+    my @items = (
+        (map { _local_item($_, $base) } @{ $db->query($lsql, @lparams)->hashes }),
+        (map { _remote_item($_) }       @{ $db->query($rsql, @rparams)->hashes }),
+    );
+
+    _finish($c, $db, \@items, $limit);
+}
+
+sub _limit ($c) {
+    my $limit = $c->param('limit') // 50;
+    return ($limit =~ /\A\d+\z/ && $limit >= 1 && $limit <= 100) ? $limit + 0 : 50;
+}
+
+sub _finish ($c, $db, $items, $limit) {
+    my @items = sort {
+        ($b->{published_at} // '') cmp ($a->{published_at} // '')
+            || $b->{source} cmp $a->{source}
+            || $b->{id} <=> $a->{id}
+    } @$items;
+
+    my $next_cursor;
+    if (@items > $limit) {
+        pop @items;
+        my $last = $items[-1];
+        $next_cursor = "$last->{published_at}|$last->{source}|$last->{id}";
+    }
+
+    attach_liked($c, $db, \@items);
 
     $c->render(json => {
         totalItems  => scalar @items,
@@ -240,146 +183,70 @@ sub local ($c) {
     });
 }
 
-sub federated ($c) {
-    my $cursor = $c->param('cursor');
-    my $limit  = $c->param('limit') // 50;
-    my $tag    = $c->param('tag');
-
-    $limit = 50 unless $limit =~ /^\d+$/ && $limit >= 1 && $limit <= 100;
-    $tag = _normalize_tag($tag);
-
-    my $db   = $c->pg->db;
-    my $base = $c->config('base_url');
-
-    my ($cursor_time, $cursor_id) = _parse_cursor($cursor);
-
-    my @items;
-
-    my $lsql = 'SELECT id, username, title, description, activity_id, duration_seconds,
-                       width, height, transcode_status, published_at, tags,
-                       (SELECT COUNT(*) FROM likes WHERE video_id = videos.id) AS like_count,
-                       (SELECT COUNT(*) FROM comments WHERE video_id = videos.id) AS comment_count
-                  FROM videos';
-    my @lparams;
-    my @lwheres;
-
-    if ($tag) {
-        push @lwheres, '? = ANY(tags)';
-        push @lparams, $tag;
-    }
-
-    if ($cursor_time) {
-        push @lwheres, '(published_at, id) < (?, ?)';
-        push @lparams, $cursor_time, $cursor_id;
-    }
-
-    if (@lwheres) {
-        $lsql .= ' WHERE ' . join(' AND ', @lwheres);
-    }
-
-    $lsql .= ' ORDER BY published_at DESC, id DESC LIMIT ?';
-    push @lparams, $limit + 1;
-
-    my $local = $db->query($lsql, @lparams)->hashes;
-
-    for my $v (@$local) {
-        push @items, {
-            source           => 'local',
-            id               => $v->{id} + 0,
-            username         => $v->{username},
-            title            => $v->{title},
-            description      => $v->{description} // '',
-            tags             => _tags_array($v->{tags}),
-            url              => $v->{activity_id},
-            hls_url          => $v->{transcode_status} eq 'ready'
-                ? "$base/users/$v->{username}/videos/$v->{id}/hls/master.m3u8"
-                : undef,
-            poster_url       => $v->{transcode_status} eq 'ready'
-                ? "$base/users/$v->{username}/videos/$v->{id}/hls/poster.jpg"
-                : undef,
-            duration         => $v->{duration_seconds} ? 0 + $v->{duration_seconds} : undef,
-            width            => $v->{width}  ? 0 + $v->{width}  : undef,
-            height           => $v->{height} ? 0 + $v->{height} : undef,
-            transcode_status => $v->{transcode_status},
-            published_at     => $v->{published_at},
-            like_count       => $v->{like_count} + 0,
-            comment_count    => $v->{comment_count} + 0,
-        };
-    }
-
-    my $rsql = q{
+sub _remote_sql ($inner_where) {
+    return qq{
         SELECT id, remote_actor, object_id, title, description,
-               video_url, media_type, duration, width, height, published_at, poster_url, tags
+               video_url, media_type, duration, width, height, published_at, poster_url, tags,
+               comment_count, author_icon
           FROM (
               SELECT DISTINCT ON (object_id)
                      id, remote_actor, object_id, title, description,
-                     video_url, media_type, duration, width, height, published_at, poster_url, tags
+                     video_url, media_type, duration, width, height,
+                     COALESCE(published_at, created_at) AS published_at,
+                     poster_url, tags,
+                     (SELECT COUNT(*) FROM comments WHERE video_actor = remote_videos.object_id) AS comment_count,
+                     (SELECT actor->'icon'->>'url' FROM remote_actors ra WHERE ra.url = remote_videos.remote_actor) AS author_icon
                 FROM remote_videos
+               $inner_where
                ORDER BY object_id, id
           ) AS unique_remote
     };
-    my @rparams;
-    my @rwheres;
+}
 
-    if ($tag) {
-        push @rwheres, '? = ANY(tags)';
-        push @rparams, $tag;
-    }
+sub _local_item ($v, $base) {
+    my $ready = $v->{transcode_status} eq 'ready';
+    return {
+        source           => 'local',
+        id               => $v->{id} + 0,
+        username         => $v->{username},
+        title            => $v->{title},
+        description      => $v->{description} // '',
+        tags             => _tags_array($v->{tags}),
+        url              => $v->{activity_id},
+        hls_url          => $ready ? "$base/users/$v->{username}/videos/$v->{id}/hls/master.m3u8" : undef,
+        poster_url       => $ready ? "$base/users/$v->{username}/videos/$v->{id}/hls/poster.jpg"  : undef,
+        duration         => $v->{duration_seconds} ? 0 + $v->{duration_seconds} : undef,
+        width            => $v->{width}  ? 0 + $v->{width}  : undef,
+        height           => $v->{height} ? 0 + $v->{height} : undef,
+        transcode_status => $v->{transcode_status},
+        published_at     => $v->{published_at},
+        like_count       => $v->{like_count} + 0,
+        comment_count    => $v->{comment_count} + 0,
+        has_avatar       => $v->{has_avatar} ? 1 : 0,
+    };
+}
 
-    if ($cursor_time) {
-        push @rwheres, '(published_at, id) < (?, ?)';
-        push @rparams, $cursor_time, $cursor_id;
-    }
-
-    if (@rwheres) {
-        $rsql .= ' WHERE ' . join(' AND ', @rwheres);
-    }
-
-    $rsql .= ' ORDER BY published_at DESC NULLS LAST, id DESC LIMIT ?';
-    push @rparams, $limit + 1;
-
-    my $remote = $db->query($rsql, @rparams)->hashes;
-
-    for my $v (@$remote) {
-        push @items, {
-            source           => 'remote',
-            id               => $v->{id} + 0,
-            username         => _short_actor($v->{remote_actor}),
-            remote_actor     => $v->{remote_actor},
-            title            => $v->{title} // '',
-            description      => $v->{description} // '',
-            tags             => _tags_array($v->{tags}),
-            url              => $v->{video_url},
-            hls_url          => undef,
-            poster_url       => $v->{poster_url},
-            duration         => $v->{duration} ? 0 + $v->{duration} : undef,
-            width            => $v->{width}    ? 0 + $v->{width}    : undef,
-            height           => $v->{height}   ? 0 + $v->{height}   : undef,
-            transcode_status => 'ready',
-            published_at     => $v->{published_at},
-            like_count       => 0,
-            comment_count    => 0,
-        };
-    }
-
-    @items = sort {
-        my $a_key = $a->{published_at} // '';
-        my $b_key = $b->{published_at} // '';
-        $b_key cmp $a_key || $b->{id} <=> $a->{id}
-    } @items;
-
-    my $next_cursor;
-    if (@items > $limit) {
-        pop @items;
-        my $last = $items[-1];
-        $next_cursor = "$last->{published_at}|$last->{id}";
-    }
-
-    $c->render(json => {
-        totalItems  => scalar @items,
-        next_cursor => $next_cursor,
-        items       => \@items,
-    });
+sub _remote_item ($v) {
+    return {
+        source           => 'remote',
+        id               => $v->{id} + 0,
+        username         => _short_actor($v->{remote_actor}),
+        remote_actor     => $v->{remote_actor},
+        title            => $v->{title} // '',
+        description      => $v->{description} // '',
+        tags             => _tags_array($v->{tags}),
+        url              => $v->{video_url},
+        hls_url          => undef,
+        poster_url       => $v->{poster_url},
+        author_icon      => $v->{author_icon},
+        duration         => $v->{duration} ? 0 + $v->{duration} : undef,
+        width            => $v->{width}    ? 0 + $v->{width}    : undef,
+        height           => $v->{height}   ? 0 + $v->{height}   : undef,
+        transcode_status => 'ready',
+        published_at     => $v->{published_at},
+        like_count       => 0,
+        comment_count    => ($v->{comment_count} // 0) + 0,
+    };
 }
 
 sub _tags_array ($raw) {
@@ -398,10 +265,19 @@ sub _short_actor ($actor) {
 }
 
 sub _parse_cursor ($cursor) {
-    return (undef, undef) unless defined $cursor && length $cursor;
-    my ($t, $id) = split /\|/, $cursor, 2;
-    return (undef, undef) unless $t && $id && $id =~ /^\d+$/;
-    return ($t, $id);
+    return () unless defined $cursor && length $cursor;
+    my ($t, $src, $id) = split /\|/, $cursor, 3;
+    return () unless $t && $src && $src =~ /\A(?:local|remote)\z/ && $id && $id =~ /\A\d+\z/;
+    return ($t, $src, $id);
+}
+
+sub _cursor_clause ($cursor, $source) {
+    my ($t, $csrc, $id) = _parse_cursor($cursor);
+    return () unless defined $t;
+    return ('(published_at, id) < (?, ?)', $t, $id) if $csrc eq $source;
+    return $source eq 'local'
+        ? ('published_at <= ?', $t)
+        : ('published_at < ?',  $t);
 }
 
 sub _normalize_tag ($tag) {

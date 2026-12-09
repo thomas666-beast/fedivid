@@ -5,6 +5,7 @@ import { getSession, getTimeline, getMyBoosts } from '../api'
 import VideoPreviewCard from '../components/VideoPreviewCard.vue'
 import Icon from '../components/Icon.vue'
 import { useInfiniteScroll } from '../composables/useInfiniteScroll'
+import { useStatusPolling } from '../composables/useStatusPolling'
 
 const router = useRouter()
 const items = ref([])
@@ -12,6 +13,12 @@ const error = ref(null)
 const cursor = ref(null)
 const me = ref(null)
 const myBoosts = ref(new Set())
+
+function videoOf(item) {
+  return item.source === 'boost' ? item.video : item
+}
+
+useStatusPolling(() => items.value.map(videoOf))
 
 async function loadPage() {
   if (!me.value) return false
@@ -24,17 +31,21 @@ async function loadPage() {
 const { sentinel, loading, done, markReady } = useInfiniteScroll(loadPage)
 
 onMounted(async () => {
-  const sess = await getSession()
-  if (!sess) { router.push('/login'); return }
-  me.value = sess
-
   try {
-    myBoosts.value = await getMyBoosts(sess.username)
-  } catch { /* ignore */ }
+    const sess = await getSession()
+    if (!sess) { router.push('/login'); return }
+    me.value = sess
 
-  const hasMore = await loadPage()
-  if (!hasMore) done.value = true
-  markReady()
+    try {
+      myBoosts.value = await getMyBoosts(sess.username)
+    } catch { /* ignore */ }
+
+    const hasMore = await loadPage()
+    if (!hasMore) done.value = true
+    markReady()
+  } catch (e) {
+    error.value = e.message
+  }
 })
 
 function onBoostToggled({ url, boosted }) {
@@ -42,10 +53,6 @@ function onBoostToggled({ url, boosted }) {
   if (boosted) next.add(url)
   else next.delete(url)
   myBoosts.value = next
-}
-
-function videoOf(item) {
-  return item.source === 'boost' ? item.video : item
 }
 </script>
 

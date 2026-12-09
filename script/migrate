@@ -1,12 +1,88 @@
 #!/usr/bin/env perl
-use Mojo::Base -strict;
+# Applies database migrations (migrations.sql) to one instance.
+#
+#   perl script/migrate NAME [--status]
+#
+# NAME is an instance from instances/NAME.env. Without it the current
+# environment (FEDIVID_* variables) is used, as before.
+use strict;
+use warnings;
 use FindBin;
-use lib "$FindBin::Bin/../lib";
-use FediVid;
+use Cwd qw(abs_path);
 
+my ($ROOT, $DIR);
+BEGIN {
+    $ROOT = abs_path("$FindBin::Bin/..");
+    $DIR  = $ENV{FEDIVID_INSTANCES_DIR} // "$ROOT/instances";
+    unshift @INC, "$ROOT/local/lib/perl5" if -d "$ROOT/local/lib/perl5";
+    unshift @INC, "$ROOT/lib";
+}
+
+use Mojo::Base -strict, -signatures;
+use Getopt::Long qw(GetOptionsFromArray);
+
+my ($status, $help);
+GetOptionsFromArray(\@ARGV, 'status' => \$status, 'help|h' => \$help) or usage(1);
+usage(0) if $help;
+
+my $name = shift @ARGV;
+die "unexpected arguments: @ARGV\n" if @ARGV;
+
+if (defined $name) {
+    die "instance name must match [a-z][a-z0-9_]{0,23}\n" unless $name =~ /\A[a-z][a-z0-9_]{0,23}\z/;
+    my $file = "$DIR/$name.env";
+    die "instance '$name' not found ($file)\n" unless -f $file;
+    load_env($file);
+}
+chdir $ROOT or die "cannot chdir to $ROOT: $!\n";
+
+require FediVid;
 my $app = FediVid->new;
-$app->pg->migrations
-         ->from_file($app->home->rel_file('migrations.sql'))
-         ->migrate;
 
-say 'migrations applied to ' . $app->config('database_url');
+my $migrations = $app->pg->migrations->from_file($app->home->rel_file('migrations.sql'));
+my $active = $migrations->active;
+my $latest = $migrations->latest;
+(my $target = $app->config('database_url') // '') =~ s{(://[^:/@]+:)[^@]+(\@)}{$1****$2};
+
+say "Database: $target";
+say "Current version: $active, latest: $latest";
+
+if ($status) {
+    say $active == $latest ? "Up to date." : "Pending: " . ($latest - $active) . " migration(s).";
+    exit 0;
+}
+
+if ($active == $latest) {
+    say "Already up to date.";
+    exit 0;
+}
+
+$migrations->migrate;
+say "Migrated to version " . $migrations->active . ".";
+exit 0;
+
+sub load_env ($file) {
+    open my $fh, '<', $file or die "cannot read $file: $!\n";
+    while (my $line = <$fh>) {
+        chomp $line;
+        $line =~ s/\r\z//;
+        next if $line =~ /\A\s*(?:#|\z)/;
+        $line =~ s/\A\s*export\s+//;
+        next unless $line =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*\z/;
+        my ($k, $v) = ($1, $2);
+        if    ($v =~ /\A"(.*)"\z/s) { ($v = $1) =~ s/\\(["\\\$`])/$1/g }
+        elsif ($v =~ /\A'(.*)'\z/s) { $v = $1 }
+        $ENV{$k} = $v;
+    }
+    close $fh;
+}
+
+sub usage ($code) {
+    print <<'USAGE';
+Usage: perl script/migrate [NAME] [--status]
+
+  NAME        instance from instances/NAME.env (default: current environment)
+  --status    show current and latest version, change nothing
+USAGE
+    exit $code;
+}

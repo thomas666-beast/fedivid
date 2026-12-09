@@ -1,10 +1,11 @@
 package FediVid::Controller::ApiMessages;
 use Mojo::Base 'Mojolicious::Controller', -signatures;
 use Mojo::JSON qw(encode_json decode_json);
-use Mojo::Util qw(trim);
+use Mojo::Util qw(trim xml_escape);
 use Mojo::URL;
 use FediVid::Signature qw(verify_request verify_digest);
 use FediVid::RemoteActor;
+use FediVid::RateLimit qw(check_rate);
 use FediVid::WebFinger qw(resolve_handle);
 use FediVid::Auth qw(authenticate_as);
 
@@ -48,6 +49,17 @@ sub send ($c) {
         error  => 'unauthorized',
         detail => $auth_err,
     }, status => 401) unless $authed;
+
+    unless ($ENV{FEDIVID_RATE_LIMIT_DISABLED}) {
+        my ($allowed, $retry_in) = check_rate($db, "msg:$from_local", 30, 60);
+        unless ($allowed) {
+            $c->res->headers->header('Retry-After' => $retry_in);
+            return $c->render(json => {
+                error       => 'rate_limited',
+                retry_after => $retry_in,
+            }, status => 429);
+        }
+    }
 
     # Normalize recipient — either local or remote
     my ($to_actor, $to_err) = _normalize_recipient($c, $to);
@@ -100,21 +112,34 @@ sub send ($c) {
     my $actor_url = $remote->{id} // $to_actor;
 
     my $activity_id = "$base/users/$from_local#notes/" . time . '-' . int(rand(1_000_000));
+    my $now         = _now_iso();
+
+    # "@name@host" for the Mention tag
+    my $peer_host = Mojo::URL->new($actor_url)->host_port // '';
+    my $peer_name = $remote->{preferredUsername} // 'user';
+    my $mention   = "\@$peer_name\@$peer_host";
 
     my $activity = {
         '@context' => 'https://www.w3.org/ns/activitystreams',
         id         => $activity_id,
         type       => 'Create',
         actor      => $from_actor,
+        published  => $now,
         to         => [$actor_url],
+        cc         => [],
         object     => {
             id           => "$activity_id#object",
             type         => 'Note',
             attributedTo => $from_actor,
             to           => [$actor_url],
-            content      => $text,
-            mediaType    => 'text/plain',
-            published    => _now_iso(),
+            cc           => [],
+            content      => _html($text),
+            published    => $now,
+            tag          => [{
+                type => 'Mention',
+                href => $actor_url,
+                name => $mention,
+            }],
         },
     };
 
@@ -161,9 +186,11 @@ sub inbox ($c) {
         $actor
     )->hashes;
 
+    # Hidden (deleted) messages must not count as unread.
     my $unread = $db->query(
         'SELECT COUNT(*) AS n FROM messages
-          WHERE recipient_actor = ? AND read_at IS NULL',
+          WHERE recipient_actor = ? AND read_at IS NULL
+            AND hidden_by_recipient = FALSE',
         $actor
     )->hash->{n};
 
@@ -194,17 +221,21 @@ sub thread ($c) {
     my $base = $c->config('base_url');
     my $me   = "$base/users/$session_user";
 
-    my ($other_actor) = _normalize_recipient($c, $other);
+    my $other_actor = _find_peer($c, $db, $me, $other);
     return $c->render(json => { error => 'not_found' }, status => 404)
         unless $other_actor;
 
+    # Latest 500 messages, shown oldest-first.
     my $rows = $db->query(
-        'SELECT id, sender_actor, recipient_actor, body, read_at, created_at
-           FROM messages
-          WHERE (sender_actor = ? AND recipient_actor = ? AND hidden_by_sender = FALSE)
-             OR (sender_actor = ? AND recipient_actor = ? AND hidden_by_recipient = FALSE)
-          ORDER BY created_at ASC
-          LIMIT 500',
+        'SELECT * FROM (
+             SELECT id, sender_actor, recipient_actor, body, read_at, created_at
+               FROM messages
+              WHERE (sender_actor = ? AND recipient_actor = ? AND hidden_by_sender = FALSE)
+                 OR (sender_actor = ? AND recipient_actor = ? AND hidden_by_recipient = FALSE)
+              ORDER BY created_at DESC, id DESC
+              LIMIT 500
+         ) t
+         ORDER BY created_at ASC, id ASC',
         $me, $other_actor, $other_actor, $me
     )->hashes;
 
@@ -253,7 +284,7 @@ sub thread_read ($c) {
     my @candidates = ($other);
     push @candidates, "$base/users/$other" if $other !~ m{/};
 
-    my ($resolved) = _normalize_recipient($c, $other);
+    my $resolved = _find_peer($c, $db, $me, $other);
     push @candidates, $resolved if $resolved;
 
     my @unique = do {
@@ -406,11 +437,45 @@ sub _normalize_recipient ($c, $to) {
     return (undef, 'unrecognized recipient format');
 }
 
+# Resolve a thread peer. For "user@host" handles, match people already in
+# this user's message history first, so viewing/marking/deleting a thread
+# doesn't trigger a WebFinger lookup every time.
+sub _find_peer ($c, $db, $me, $other) {
+    return undef unless defined $other && length $other;
+
+    my $want = lc $other;
+    $want =~ s/\A\@//;
+
+    if ($want =~ /\@/) {
+        my $base = $c->config('base_url');
+        my $rows = $db->query(
+            'SELECT DISTINCT
+                    CASE WHEN sender_actor = ? THEN recipient_actor
+                         ELSE sender_actor END AS peer
+               FROM messages
+              WHERE sender_actor = ? OR recipient_actor = ?',
+            $me, $me, $me
+        )->hashes;
+        for my $r (@$rows) {
+            return $r->{peer}
+                if lc(_short_actor($r->{peer}, $base)) eq $want;
+        }
+    }
+
+    my ($actor) = _normalize_recipient($c, $other);
+    return $actor;
+}
+
 sub _require_session ($c) {
     return eval {
         require FediVid::Controller::Sessions;
         FediVid::Controller::Sessions::_current_user($c);
     };
+}
+
+# Remote servers treat `content` as HTML, so escape our plain text.
+sub _html ($text) {
+    return '<p>' . join('<br>', map { xml_escape($_) } split /\n/, $text) . '</p>';
 }
 
 sub _now_iso () {
@@ -442,12 +507,12 @@ sub delete_thread ($c) {
     return $c->render(json => { error => 'invalid_peer' }, status => 400)
         unless defined $peer && length $peer;
 
-    my ($peer_actor) = _normalize_recipient($c, $peer);
-    return $c->render(json => { error => 'not_found' }, status => 404)
-        unless $peer_actor;
-
     my $base = $c->config('base_url');
     my $me   = "$base/users/$session_user";
+
+    my $peer_actor = _find_peer($c, $db, $me, $peer);
+    return $c->render(json => { error => 'not_found' }, status => 404)
+        unless $peer_actor;
 
     # Hide messages where I'm the sender
     $db->query(
@@ -470,7 +535,7 @@ sub delete_message ($c) {
     my $db = $c->pg->db;
     my $id = $c->param('id');
     return $c->render(json => { error => 'not_found' }, status => 404)
-        unless $id =~ /^\d+$/;
+        unless defined $id && $id =~ /^\d+$/;
 
     my $session_user = _require_session($c);
     return $c->render(json => { error => 'unauthenticated' }, status => 401)

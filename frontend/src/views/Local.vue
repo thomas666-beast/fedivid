@@ -5,12 +5,15 @@ import { getSession, getLocalFeed, getMyBoosts } from '../api'
 import VideoPreviewCard from '../components/VideoPreviewCard.vue'
 import Icon from '../components/Icon.vue'
 import { useInfiniteScroll } from '../composables/useInfiniteScroll'
+import { useStatusPolling } from '../composables/useStatusPolling'
 
 const route = useRoute()
 const items = ref([])
 const error = ref(null)
 const cursor = ref(null)
 const myBoosts = ref(new Set())
+
+useStatusPolling(() => items.value)
 
 const activeTag = computed(() => route.query.tag || null)
 
@@ -86,7 +89,7 @@ function onBoostToggled({ url, boosted }) {
     <div v-else class="feed">
       <VideoPreviewCard
         v-for="v in items"
-        :key="v.id"
+        :key="`${v.source || 'local'}-${v.id}`"
         :video="v"
         :username="v.username"
         :boosted="myBoosts.has(v.url)"

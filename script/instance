@@ -1,0 +1,603 @@
+#!/usr/bin/env perl
+# FediVid instance manager.
+#
+#   perl script/instance create NAME [options]   create an instance (env, database, folders, migrations)
+#   perl script/instance run    NAME             run the web server (dev: morbo, prod: hypnotoad)
+#   perl script/instance stop   NAME             stop a production web server
+#   perl script/instance reload NAME             zero-downtime restart of a production web server
+#   perl script/instance seed   NAME [seed.pl options]
+#   perl script/instance list
+#   perl script/instance help
+use strict;
+use warnings;
+use FindBin;
+use Cwd qw(abs_path);
+
+my ($ROOT, $DIR);
+BEGIN {
+    $ROOT = abs_path("$FindBin::Bin/..");
+    $DIR  = $ENV{FEDIVID_INSTANCES_DIR} // "$ROOT/instances";
+    # Use the carton-installed modules (local/) even when not started via "carton exec".
+    if (-d "$ROOT/local/lib/perl5") {
+        unshift @INC, "$ROOT/local/lib/perl5";
+        $ENV{PERL5LIB} = "$ROOT/local/lib/perl5" . (length($ENV{PERL5LIB} // '') ? ":$ENV{PERL5LIB}" : '')
+            unless ($ENV{PERL5LIB} // '') =~ m{\Q$ROOT\E/local/lib/perl5};
+        $ENV{PATH} = "$ROOT/local/bin:" . ($ENV{PATH} // '')
+            unless ($ENV{PATH} // '') =~ m{\Q$ROOT\E/local/bin};
+    }
+    unshift @INC, "$ROOT/lib";
+}
+
+use Mojo::Base -strict, -signatures;
+use File::Path qw(make_path);
+use Getopt::Long qw(GetOptionsFromArray :config no_ignore_case);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+use POSIX ();
+
+my %commands = (
+    create => \&cmd_create,
+    run    => \&cmd_run,
+    stop   => \&cmd_stop,
+    reload => \&cmd_reload,
+    seed   => \&cmd_seed,
+    list   => \&cmd_list,
+    help   => sub { usage(0) },
+);
+
+my $command = shift @ARGV // 'help';
+$command = 'help' if $command =~ /\A(?:-h|--help)\z/;
+my $handler = $commands{$command} or do { print STDERR "unknown command: $command\n\n"; usage(1) };
+$handler->(@ARGV);
+exit 0;
+
+# =========================================================================
+# create
+# =========================================================================
+
+sub cmd_create (@args) {
+    my %o = (
+        env          => 'dev',
+        root         => '/srv/fedivid',
+        db_host      => 'localhost',
+        db_port      => 5432,
+        pg_admin_url => $ENV{FEDIVID_PG_ADMIN_URL} // 'postgresql://postgres@localhost:5432/postgres',
+        run_user     => 'fedivid',
+    );
+
+    GetOptionsFromArray(\@args, \%o,
+        'env=s', 'domain=s', 'port=i', 'title=s', 'description=s',
+        'contact=s', 'rules=s', 'categories=s', 'banner=s', 'signup=i',
+        'db_name|db-name=s', 'db_user|db-user=s', 'db_pass|db-pass=s',
+        'db_host|db-host=s', 'db_port|db-port=i', 'pg_admin_url|pg-admin-url=s',
+        'upload_dir|upload-dir=s', 'root=s', 'run_user|run-user=s',
+        'admin_secret|admin-secret=s',
+        'user=s', 'password=s', 'seed=i',
+        'no_db|no-db', 'no_migrate|no-migrate', 'no_deploy|no-deploy',
+        'run', 'force', 'dry_run|dry-run', 'help|h',
+    ) or usage(1);
+
+    usage(0) if $o{help};
+    my $name = shift @args;
+    usage(1) unless defined $name;
+    die "unexpected arguments: @args\n" if @args;
+
+    check_name($name);
+    die "--env must be dev or prod\n" unless $o{env} =~ /\A(?:dev|prod)\z/;
+    my $prod = $o{env} eq 'prod';
+
+    die "--domain is required for --env prod (for example video.example.org)\n"
+        if $prod && !length($o{domain} // '');
+    die "invalid --domain\n"
+        if defined $o{domain} && $o{domain} !~ /\A[A-Za-z0-9.-]+(?::\d+)?\z/;
+    die "invalid --user (use 3-30 letters, digits or _)\n"
+        if defined $o{user} && $o{user} !~ /\A[A-Za-z0-9_]{3,30}\z/;
+    die "--seed is only for dev instances\n" if $prod && defined $o{seed};
+    die "--seed needs a number of users above 0\n" if defined $o{seed} && $o{seed} < 1;
+
+    my $cfg      = build_config($name, \%o);
+    my $env_path = "$DIR/$name.env";
+
+    if ($o{dry_run}) {
+        print "DRY RUN: nothing will be written.\n\n";
+        print "env file: $env_path\n\n", mask(render_env($cfg)), "\n";
+        print "database: $cfg->{db_name} (role $cfg->{db_user}) on $o{db_host}:$o{db_port}\n";
+        print "folders:  $cfg->{upload_dir}\n          $cfg->{key_dir}\n";
+        print "user:     $o{user}\n" if $o{user};
+        print "seed:     $o{seed} users\n" if $o{seed};
+        print "deploy files: $DIR/$name.deploy/\n" if $prod && !$o{no_deploy};
+        return;
+    }
+
+    if (-e $env_path && !$o{force}) {
+        die "$env_path already exists. Use --force to replace it (this creates NEW secrets and logs everyone out).\n";
+    }
+
+    # 1. env file
+    make_path($DIR);
+    unlink $env_path if -e $env_path;
+    write_file($env_path, render_env($cfg), 0600);
+    step("wrote $env_path (mode 600)");
+
+    # 2. database
+    if ($o{no_db}) { step("skipped database creation (--no-db)") }
+    else {
+        eval { create_database($cfg, \%o); 1 } or do {
+            my $err = $@;
+            print STDERR "\nCould not create the database: $err\n";
+            print STDERR "Run this as a Postgres superuser, then run the command again with --no-db --force:\n\n",
+                manual_sql($cfg), "\n";
+            exit 1;
+        };
+    }
+
+    # 3. folders
+    make_path($cfg->{upload_dir}, { mode => 0750 });
+    make_path($cfg->{key_dir},    { mode => 0700 });
+    chmod 0700, $cfg->{key_dir};
+    step("folders ready: $cfg->{upload_dir}, $cfg->{key_dir}");
+
+    # 4. migrations, first user
+    if ($o{no_migrate}) { step("skipped migrations (--no-migrate)") }
+    else {
+        $ENV{ $_->[0] } = $_->[1] for @{ $cfg->{env} };
+        require FediVid;
+        my $app = FediVid->new;      # also creates the instance actor key
+        $app->pg->migrations
+            ->from_file($app->home->rel_file('migrations.sql'))
+            ->migrate;
+        step("migrations applied to $cfg->{db_name}");
+
+        if (defined $o{user}) {
+            my $pw = create_user($app, $o{user}, $o{password});
+            step("user $o{user} created, password: $pw  (shown once)") if defined $pw;
+        }
+    }
+
+    # 5. seed (dev only)
+    if (defined $o{seed}) {
+        $ENV{ $_->[0] } = $_->[1] for @{ $cfg->{env} };
+        step("seeding $o{seed} users");
+        my $rc = system($^X, "$ROOT/script/seed.pl", '--users', $o{seed});
+        die "seed.pl failed\n" if $rc != 0;
+    }
+
+    # 6. deploy files (prod)
+    if ($prod && !$o{no_deploy}) {
+        my $dir = write_deploy_files($cfg, $name, \%o);
+        step("deploy files written to $dir");
+    }
+
+    print "\n";
+    print_next_steps($cfg, $name, \%o);
+
+    cmd_run($name) if $o{run};
+}
+
+sub step ($msg) { print "  ok  $msg\n" }
+
+sub check_name ($name) {
+    die "instance name must match [a-z][a-z0-9_]{0,23}\n" unless $name =~ /\A[a-z][a-z0-9_]{0,23}\z/;
+}
+
+sub build_config ($name, $o) {
+    my $prod = $o->{env} eq 'prod';
+    my $c = { name => $name, prod => $prod };
+
+    if ($prod) {
+        $c->{domain}     = $o->{domain};
+        $c->{scheme}     = 'https';
+        $c->{port}       = $o->{port} // next_free_port();
+        $c->{db_user}    = $o->{db_user} // "fedivid_$name";
+        $c->{db_pass}    = $o->{db_pass} // rand_hex(16);
+        $c->{base}       = "$o->{root}/$name";
+        $c->{upload_dir} = $o->{upload_dir} // "$c->{base}/uploads";
+        $c->{key_dir}    = "$c->{base}/keys";
+        $c->{signup}     = $o->{signup} // 0;
+    }
+    else {
+        $c->{port}       = $o->{port} // next_free_port();
+        $c->{domain}     = $o->{domain} // "localhost:$c->{port}";
+        $c->{scheme}     = 'http';
+        $c->{db_user}    = $o->{db_user} // 'fedivid';
+        $c->{db_pass}    = $o->{db_pass} // 'fedivid';
+        $c->{base}       = "$DIR/$name.data";
+        $c->{upload_dir} = $o->{upload_dir} // "uploads/$name";
+        $c->{key_dir}    = "$DIR/$name.keys";
+        $c->{signup}     = $o->{signup} // 1;
+    }
+    $c->{db_name} = $o->{db_name} // "fedivid_$name";
+    die "invalid database name\n" unless $c->{db_name} =~ /\A[a-z][a-z0-9_]*\z/;
+    die "invalid database user\n" unless $c->{db_user} =~ /\A[a-z][a-z0-9_]*\z/;
+    die "database password may only contain letters, digits and _ - .\n"
+        unless $c->{db_pass} =~ /\A[A-Za-z0-9_.-]+\z/;
+    $c->{db_url} = "postgresql://$c->{db_user}:$c->{db_pass}\@$o->{db_host}:$o->{db_port}/$c->{db_name}";
+
+    my @env = (
+        [MOJO_MODE                    => $prod ? 'production' : 'development'],
+        [FEDIVID_INSTANCE_NAME        => $o->{title} // $name],
+        [FEDIVID_INSTANCE_DESCRIPTION => $o->{description} // ($prod ? 'A FediVid instance' : 'Development instance')],
+        [FEDIVID_INSTANCE_CONTACT     => $o->{contact} // 'admin@example.com'],
+        [FEDIVID_INSTANCE_RULES       => $o->{rules} // 'Be kind.|No spam.|No NSFW without a warning.'],
+        [FEDIVID_INSTANCE_CATEGORIES  => $o->{categories} // 'music|gaming|tech|vlog|sports'],
+        [FEDIVID_INSTANCE_BANNER      => $o->{banner} // ''],
+        [FEDIVID_SCHEME               => $c->{scheme}],
+        [FEDIVID_DOMAIN               => $c->{domain}],
+        [FEDIVID_BASE_URL             => "$c->{scheme}://$c->{domain}"],
+        [FEDIVID_LISTEN               => "http://127.0.0.1:$c->{port}"],
+        [FEDIVID_DATABASE_URL         => $c->{db_url}],
+        [FEDIVID_UPLOAD_DIR           => $c->{upload_dir}],
+        [FEDIVID_INSTANCE_KEY_DIR     => $c->{key_dir}],
+        [FEDIVID_SESSION_SECRET       => rand_hex(32)],
+        [FEDIVID_ADMIN_SECRET         => $o->{admin_secret} // rand_hex(24)],
+        [FEDIVID_ALLOW_SIGNUP         => $c->{signup} ? 1 : 0],
+    );
+    push @env, [FEDIVID_PID_FILE => "$c->{base}/hypnotoad.pid"] if $prod;
+    push @env, [FEDIVID_ALLOW_INSECURE_FETCH => 1] unless $prod;
+
+    $c->{env}      = \@env;
+    $c->{base_url} = "$c->{scheme}://$c->{domain}";
+    return $c;
+}
+
+sub render_env ($cfg) {
+    my $txt = "# FediVid instance '$cfg->{name}' ($cfg->{env}[0][1])\n"
+            . "# Generated by script/instance. Contains secrets: keep mode 600, never commit.\n";
+    $txt .= "$_->[0]=" . quote_env($_->[1]) . "\n" for @{ $cfg->{env} };
+    return $txt;
+}
+
+sub quote_env ($v) {
+    $v //= '';
+    return $v if $v =~ m{\A[A-Za-z0-9_/.:@%+=,-]*\z};
+    (my $s = $v) =~ s/(["\\\$`])/\\$1/g;
+    return qq{"$s"};
+}
+
+sub mask ($txt) {
+    $txt =~ s/^(FEDIVID_(?:SESSION|ADMIN)_SECRET)=.*$/$1=********/mg;
+    $txt =~ s{(://[^:/@\s]+:)[^@\s]+(\@)}{$1****$2}g;
+    return $txt;
+}
+
+sub write_file ($file, $data, $mode) {
+    sysopen(my $fh, $file, O_WRONLY | O_CREAT | O_EXCL, $mode) or die "cannot write $file: $!\n";
+    print {$fh} $data;
+    close $fh or die "cannot close $file: $!\n";
+    chmod $mode, $file;
+}
+
+sub write_plain ($file, $data) {
+    open my $fh, '>', $file or die "cannot write $file: $!\n";
+    print {$fh} $data;
+    close $fh or die "cannot close $file: $!\n";
+}
+
+sub next_free_port () {
+    my %used;
+    for my $f (glob "$DIR/*.env") {
+        open my $fh, '<', $f or next;
+        while (my $l = <$fh>) { $used{$1} = 1 if $l =~ /^FEDIVID_LISTEN=.*:(\d+)/ }
+        close $fh;
+    }
+    my $p = 3000;
+    $p++ while $used{$p};
+    return $p;
+}
+
+sub rand_hex ($bytes) {
+    open my $fh, '<:raw', '/dev/urandom' or die "open /dev/urandom: $!\n";
+    read($fh, my $raw, $bytes) == $bytes or die "short read from /dev/urandom\n";
+    close $fh;
+    return unpack 'H*', $raw;
+}
+
+sub rand_password ($len) {
+    my @chars = ('a'..'k', 'm'..'z', 'A'..'H', 'J'..'N', 'P'..'Z', 2..9);
+    open my $fh, '<:raw', '/dev/urandom' or die "open /dev/urandom: $!\n";
+    read($fh, my $raw, $len) == $len or die "short read from /dev/urandom\n";
+    close $fh;
+    return join '', map { $chars[ord($_) % @chars] } split //, $raw;
+}
+
+sub create_database ($cfg, $o) {
+    require Mojo::Pg;
+    my $dbh  = Mojo::Pg->new($o->{pg_admin_url})->db->dbh;
+    my $role = $dbh->quote_identifier($cfg->{db_user});
+    my $dbn  = $dbh->quote_identifier($cfg->{db_name});
+
+    my ($has_role) = $dbh->selectrow_array('SELECT 1 FROM pg_roles WHERE rolname = ?', undef, $cfg->{db_user});
+    if ($has_role) { step("database role $cfg->{db_user} already exists (password left unchanged)") }
+    else {
+        $dbh->do("CREATE ROLE $role LOGIN PASSWORD " . $dbh->quote($cfg->{db_pass}));
+        step("created database role $cfg->{db_user}");
+    }
+
+    my ($has_db) = $dbh->selectrow_array('SELECT 1 FROM pg_database WHERE datname = ?', undef, $cfg->{db_name});
+    if ($has_db) { step("database $cfg->{db_name} already exists") }
+    else {
+        $dbh->do("CREATE DATABASE $dbn OWNER $role");
+        step("created database $cfg->{db_name}");
+    }
+}
+
+sub manual_sql ($cfg) {
+    return "CREATE ROLE $cfg->{db_user} LOGIN PASSWORD '$cfg->{db_pass}';\n"
+         . "CREATE DATABASE $cfg->{db_name} OWNER $cfg->{db_user};\n";
+}
+
+sub create_user ($app, $username, $password) {
+    require FediVid::Password;
+    require Crypt::OpenSSL::RSA;
+    my $db = $app->pg->db;
+
+    if ($db->query('SELECT 1 FROM users WHERE username = ?', $username)->array) {
+        step("user $username already exists, left unchanged");
+        return undef;
+    }
+
+    my $generated = !defined $password;
+    $password = rand_password(16) if $generated;
+
+    my $rsa = Crypt::OpenSSL::RSA->generate_key(2048);
+    $db->query(
+        'INSERT INTO users (username, private_key_pem, public_key_pem, password_hash)
+              VALUES (?, ?, ?, ?)',
+        $username, $rsa->get_private_key_string, $rsa->get_public_key_x509_string,
+        FediVid::Password::hash_password($password),
+    );
+    return $generated ? $password : '(the one you supplied)';
+}
+
+sub fill ($tpl, %v) {
+    $tpl =~ s/\@\@(\w+)\@\@/defined $v{$1} ? $v{$1} : die "missing template value $1\n"/ge;
+    return $tpl;
+}
+
+sub write_deploy_files ($cfg, $name, $o) {
+    my $dir = "$DIR/$name.deploy";
+    make_path($dir);
+    my %v = (
+        NAME => $name, ROOT => $ROOT, USER => $o->{run_user},
+        PORT => $cfg->{port}, DOMAIN => $cfg->{domain},
+    );
+
+    my $web = <<'UNIT';
+[Unit]
+Description=FediVid @@NAME@@ (web)
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=@@USER@@
+WorkingDirectory=@@ROOT@@
+ExecStart=/usr/bin/env perl script/instance run @@NAME@@
+ExecReload=/usr/bin/env perl script/instance reload @@NAME@@
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+    my $workers = <<'UNIT';
+[Unit]
+Description=FediVid @@NAME@@ (workers: transcode, delivery, poster)
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=@@USER@@
+WorkingDirectory=@@ROOT@@
+ExecStart=/usr/bin/env perl script/workers @@NAME@@
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+    my $nginx = <<'CONF';
+map $http_upgrade $fv_@@NAME@@_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name @@DOMAIN@@;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name @@DOMAIN@@;
+
+    # Certificates, for example from certbot (adjust the paths).
+    ssl_certificate     /etc/letsencrypt/live/@@DOMAIN@@/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/@@DOMAIN@@/privkey.pem;
+
+    client_max_body_size 500m;
+
+    location / {
+        proxy_pass http://127.0.0.1:@@PORT@@;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $fv_@@NAME@@_upgrade;
+        proxy_read_timeout 300s;
+        proxy_request_buffering off;
+    }
+}
+CONF
+
+    write_plain("$dir/fedivid-$name.service",         fill($web,     %v));
+    write_plain("$dir/fedivid-$name-workers.service", fill($workers, %v));
+    write_plain("$dir/nginx-$name.conf",              fill($nginx,   %v));
+    return $dir;
+}
+
+sub print_next_steps ($cfg, $name, $o) {
+    print "Instance '$name' is ready: $cfg->{base_url}\n\n";
+    if ($cfg->{prod}) {
+        print <<"TXT";
+Next steps (production):
+  1. Give the service user its folder and the env file (it holds the secrets):
+       sudo chown -R $o->{run_user}: $cfg->{base} $DIR/$name.env
+  2. Install and start the services:
+       sudo cp $DIR/$name.deploy/*.service /etc/systemd/system/
+       sudo systemctl daemon-reload
+       sudo systemctl enable --now fedivid-$name fedivid-$name-workers
+  3. Install the nginx site and get a certificate for $cfg->{domain}:
+       sudo cp $DIR/$name.deploy/nginx-$name.conf /etc/nginx/conf.d/
+  4. Check:
+       curl -s $cfg->{base_url}/health
+       curl -s -H 'Accept: application/activity+json' $cfg->{base_url}/actor
+Admin token: FEDIVID_ADMIN_SECRET in $DIR/$name.env
+TXT
+    }
+    else {
+        print <<"TXT";
+Next steps (development):
+  perl script/instance run $name       # web server with auto-reload
+  perl script/workers $name            # transcode, delivery and poster workers
+Admin token: FEDIVID_ADMIN_SECRET in $DIR/$name.env
+TXT
+    }
+}
+
+# =========================================================================
+# run / stop / reload / seed / list
+# =========================================================================
+
+sub parse_env_file ($file) {
+    open my $fh, '<', $file or die "cannot read $file: $!\n";
+    my %e;
+    while (my $line = <$fh>) {
+        chomp $line;
+        $line =~ s/\r\z//;
+        next if $line =~ /\A\s*(?:#|\z)/;
+        $line =~ s/\A\s*export\s+//;
+        unless ($line =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*\z/) {
+            warn "$file line $.: ignored (not KEY=value)\n";
+            next;
+        }
+        my ($k, $v) = ($1, $2);
+        if    ($v =~ /\A"(.*)"\z/s) { ($v = $1) =~ s/\\(["\\\$`])/$1/g }
+        elsif ($v =~ /\A'(.*)'\z/s) { $v = $1 }
+        $e{$k} = $v;
+    }
+    close $fh;
+    return \%e;
+}
+
+sub load_instance ($name) {
+    die "usage: perl script/instance <command> NAME\n" unless defined $name;
+    check_name($name);
+    my $file = "$DIR/$name.env";
+    die "instance '$name' not found ($file). Create it with: perl script/instance create $name\n" unless -f $file;
+    my $env = parse_env_file($file);
+    $ENV{$_} = $env->{$_} for keys %$env;
+    for my $need (qw(FEDIVID_DATABASE_URL FEDIVID_LISTEN FEDIVID_BASE_URL)) {
+        die "$file: $need is missing\n" unless length($ENV{$need} // '');
+    }
+    chdir $ROOT or die "cannot chdir to $ROOT: $!\n";
+    return $env;
+}
+
+sub exec_program (@cmd) {
+    exec { $cmd[0] } @cmd or die "cannot start $cmd[0]: $!\n"
+        . "(install the dependencies with 'carton install' in $ROOT)\n";
+}
+
+sub cmd_run ($name = undef) {
+    load_instance($name);
+    my $mode = $ENV{MOJO_MODE} // 'development';
+    print "FediVid '$name' ($mode) at $ENV{FEDIVID_BASE_URL}, listening on $ENV{FEDIVID_LISTEN}\n";
+    if ($mode eq 'production') {
+        exec_program('hypnotoad', '-f', "$ROOT/script/fedivid");
+    }
+    # Watch only the code, not uploads, so an upload never restarts the server.
+    exec_program('morbo', '-l', $ENV{FEDIVID_LISTEN},
+        '-w', "$ROOT/lib", '-w', "$ROOT/script", '-w', "$ROOT/config", '-w', "$ROOT/migrations.sql",
+        "$ROOT/script/fedivid");
+}
+
+sub cmd_stop ($name = undef) {
+    load_instance($name);
+    exec_program('hypnotoad', '-s', "$ROOT/script/fedivid");
+}
+
+sub cmd_reload ($name = undef) {
+    load_instance($name);
+    exec_program('hypnotoad', "$ROOT/script/fedivid");
+}
+
+sub cmd_seed ($name = undef, @args) {
+    load_instance($name);
+    die "refusing to seed a production instance\n" if ($ENV{MOJO_MODE} // '') eq 'production';
+    print "Seeding '$name' ($ENV{FEDIVID_DATABASE_URL})\n";
+    exec_program($^X, "$ROOT/script/seed.pl", @args);
+}
+
+sub cmd_list () {
+    my @files = sort glob "$DIR/*.env";
+    unless (@files) { print "No instances in $DIR\n"; return }
+    printf "%-14s %-12s %-34s %-24s %s\n", qw(NAME MODE URL LISTEN DATABASE);
+    for my $f (@files) {
+        my ($name) = $f =~ m{([^/]+)\.env\z};
+        my $e = eval { parse_env_file($f) } or next;
+        (my $db = $e->{FEDIVID_DATABASE_URL} // '') =~ s{.*/}{};
+        printf "%-14s %-12s %-34s %-24s %s\n", $name, $e->{MOJO_MODE} // 'development',
+            $e->{FEDIVID_BASE_URL} // '', $e->{FEDIVID_LISTEN} // '', $db;
+    }
+}
+
+sub usage ($code) {
+    print <<'USAGE';
+Usage: perl script/instance COMMAND NAME [options]
+
+Commands:
+  create NAME   create an instance: env file, database, folders, migrations
+  run NAME      run the web server (dev: morbo with reload, prod: hypnotoad)
+  stop NAME     stop a production web server
+  reload NAME   zero-downtime restart of a production web server
+  seed NAME     fill a dev instance with test data (options go to seed.pl:
+                --users N, --password P, --reset)
+  list          list instances
+
+create options:
+  --env dev|prod        dev (default) or prod
+  --domain HOST         public host name (required for prod; dev: localhost:PORT)
+  --port N              local listen port (default: next free one from 3000)
+  --title TEXT  --description TEXT  --contact TEXT  --rules "A|B|C"
+  --categories "a|b"    --banner URL
+  --signup 0|1          open signup (dev 1, prod 0)
+  --user NAME           also create this user      --password PASS (else generated)
+  --admin-secret TOKEN  use this admin token (else random)
+  --seed N              dev only: seed N users after creating
+  --run                 start the web server when done
+
+  Database (dev role fedivid/fedivid, prod: random password):
+  --db-name --db-user --db-pass --db-host --db-port
+  --pg-admin-url URL    superuser connection used to create the role and database
+                        (default postgresql://postgres@localhost:5432/postgres,
+                         or $FEDIVID_PG_ADMIN_URL)
+
+  Other:
+  --root DIR            prod base folder (default /srv/fedivid)
+  --upload-dir DIR      override the upload folder
+  --run-user USER       prod systemd user (default fedivid)
+  --no-db --no-migrate --no-deploy   skip a step
+  --force               replace an existing NAME.env (new secrets)
+  --dry-run             show what would happen, write nothing
+
+Examples:
+  perl script/instance create local --user james --run
+  perl script/instance create video --env prod --domain video.example.org --user james
+  perl script/instance seed local --users 200
+USAGE
+    exit $code;
+}

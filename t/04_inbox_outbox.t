@@ -11,18 +11,22 @@ use Crypt::OpenSSL::RSA;
 use Mojo::JSON qw(decode_json encode_json);
 use Mojo::Transaction::HTTP;
 
+
 # --- Fake UA: captures outbound, never hits the network ---
 package FakeUA {
     use Mojo::Base -strict, -signatures;
 
+
     sub new ($class) { bless {}, $class }
 
-    sub build_tx ($self, $method, $url) {
+
+    sub build_tx ($self, $method, $url, @rest) {
         my $tx = Mojo::Transaction::HTTP->new;
         $tx->req->method($method);
         $tx->req->url->parse($url);
         return $tx;
     }
+
 
     sub start ($self, $tx) {
         $tx->res->code(202);
@@ -32,17 +36,19 @@ package FakeUA {
     }
 }
 
+
 package main;
+
 
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
 
+
 local $ENV{FEDIVID_ADMIN_SECRET} = 'test-admin-token';
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 
 my $t  = Test::Mojo->new('FediVid');
 my $pg = setup_test_db($t->app);
+
 
 # Create alice via the API so she gets a real RSA key pair
 $t->post_ok('/api/users',
@@ -50,10 +56,12 @@ $t->post_ok('/api/users',
     json => { username => 'alice' },
 )->status_is(201);
 
+
 # --- Unknown user ---
 $t->get_ok('/users/nobody/outbox')->status_is(404);
 $t->post_ok('/users/nobody/inbox', json => { type => 'Follow' })
   ->status_is(404);
+
 
 # --- Empty outbox for real user ---
 $t->get_ok('/users/alice/outbox')
@@ -64,10 +72,12 @@ $t->get_ok('/users/alice/outbox')
   ->json_is('/orderedItems', [])
   ->json_is('/id', 'http://localhost:3000/users/alice/outbox');
 
-# --- Unsigned POST → 401 ---
+
+# --- Unsigned POST -> 401 ---
 $t->post_ok('/users/alice/inbox', json => { type => 'Follow' })
   ->status_is(401)
   ->json_is('/error', 'missing_signature');
+
 
 # --- Set up remote actor ---
 my $remote_rsa  = Crypt::OpenSSL::RSA->generate_key(2048);
@@ -75,6 +85,7 @@ my $remote_priv = $remote_rsa->get_private_key_string();
 my $remote_pub  = $remote_rsa->get_public_key_x509_string();
 my $remote_key_id = 'https://remote.test/users/bob#main-key';
 my $actor_url     = 'https://remote.test/users/bob';
+
 
 $pg->db->query(
     'INSERT INTO remote_actors (url, actor, public_key, fetched_at)
@@ -93,30 +104,64 @@ $pg->db->query(
     $remote_pub,
 );
 
+
 # Replace the app's UA so outbound delivery is captured, not sent
 $t->app->ua(FakeUA->new);
 
-# --- Signed Follow → 202 ---
+
+# --- Signed Follow -> 202 ---
 my $body = encode_json({
     '@context' => 'https://www.w3.org/ns/activitystreams',
     type       => 'Follow',
     actor      => $actor_url,
     object     => 'http://localhost:3000/users/alice',
 });
-my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
+
+# Absolute URL: the signature covers the Host header, so the request must
+# already know its host when it is signed.
+my $inbox_url = $t->ua->server->url->clone->path('/users/alice/inbox');
+my $tx = $t->ua->build_tx(POST => $inbox_url);
 $tx->req->headers->content_type('application/activity+json');
 $tx->req->body($body);
 sign_request($tx->req, $remote_key_id, $remote_priv);
 $t->ua->start($tx);
-is $tx->res->code, 202, 'signed Follow accepted';
+is($tx->res->code, 202, 'signed Follow accepted')
+    or diag $tx->res->body;
 
-# The outbox should now contain the Accept we sent back
+
+# --- The follower is recorded as accepted ---
+my $follower = $pg->db->query(
+    'SELECT remote_actor, remote_inbox, accepted
+       FROM followers WHERE local_user = ?', 'alice'
+)->hash;
+ok $follower, 'follower row created';
+is $follower->{remote_actor}, $actor_url, 'follower is bob';
+is $follower->{remote_inbox}, 'https://remote.test/users/bob/inbox', 'follower inbox stored';
+ok $follower->{accepted}, 'follower marked accepted';
+
+
+# --- The Accept is queued for the delivery worker ---
+my $deliveries = $pg->db->query(
+    'SELECT inbox_url, activity, attempts, completed_at
+       FROM deliveries WHERE username = ? ORDER BY id', 'alice'
+)->hashes;
+is scalar(@$deliveries), 1, 'one delivery queued';
+
+my $d   = $deliveries->[0];
+my $act = decode_json($d->{activity});
+is $d->{inbox_url}, 'https://remote.test/users/bob/inbox', 'delivery goes to bob\'s inbox';
+is $d->{attempts}, 0, 'delivery not attempted yet';
+ok !defined $d->{completed_at}, 'delivery not completed yet';
+is $act->{type},          'Accept', 'queued activity is an Accept';
+is $act->{actor},         'http://localhost:3000/users/alice', 'Accept is from alice';
+is $act->{object}{type},  'Follow', 'Accept wraps the Follow';
+is $act->{object}{actor}, $actor_url, 'Follow was from bob';
+
+
+# --- Accepts are not public: the outbox stays empty ---
 $t->get_ok('/users/alice/outbox')
   ->status_is(200)
-  ->json_is('/totalItems', 1)
-  ->json_is('/orderedItems/0/type',   'Accept')
-  ->json_is('/orderedItems/0/actor',  'http://localhost:3000/users/alice')
-  ->json_is('/orderedItems/0/object/type', 'Follow')
-  ->json_is('/orderedItems/0/object/actor', $actor_url);
+  ->json_is('/totalItems', 0);
+
 
 done_testing();

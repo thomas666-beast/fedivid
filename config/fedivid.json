@@ -5,7 +5,7 @@
     "domain": "localhost:3000",
     "base_url": "http://localhost:3000",
     "listen": "http://127.0.0.1:3000",
-    "database_url": "postgresql://postgres:1234pass@localhost/fedivid_local",
+    "database_url": "postgresql://fedivid:fedivid@localhost:5432/fedivid",
     "upload_dir": "uploads/local",
     "session_secret": "dev-insecure-change-me",
     "admin_secret": "test-admin-token",

@@ -3,6 +3,7 @@ import { ref, onMounted, onBeforeUnmount, watch, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getSession, likeVideo, unlikeVideo, likeStatus, boost, unboost, updateVideo, deleteVideo, getMyBoosts } from '../api'
 import { fmtCount, fmtTime } from '../utils/format'
+import { on, connection } from '../lib/realtime'
 import VideoPlayer from '../components/VideoPlayer.vue'
 import Comments from '../components/Comments.vue'
 import Avatar from '../components/Avatar.vue'
@@ -16,6 +17,7 @@ const loading = ref(true)
 const error = ref(null)
 const me = ref(null)
 const liked = ref(false)
+const likeBusy = ref(false)
 const boosted = ref(false)
 const boostBusy = ref(false)
 const menuOpen = ref(false)
@@ -28,14 +30,66 @@ const editError = ref(null)
 
 const isOwner = computed(() => me.value && video.value && me.value.username === video.value.username)
 
+const videoUrl = () =>
+  `/api/users/${encodeURIComponent(route.params.username)}/videos/${encodeURIComponent(route.params.id)}`
+
+/* ---- Live processing status: websocket events + slow polling fallback ---- */
+let pollT = null
+let lastPoll = 0
+let offs = []   // unsubscribe functions for realtime events
+
+const inFlight = () => {
+  const s = video.value?.transcode_status
+  return !!s && !['ready', 'failed'].includes(String(s).trim().toLowerCase())
+}
+
+async function refreshStatus() {
+  try {
+    const res = await fetch(`${videoUrl()}?_=${Date.now()}`, {
+      cache: 'no-store',
+      credentials: 'include',
+    })
+    if (!res.ok || !video.value) return
+    const fresh = await res.json()
+    Object.assign(video.value, {
+      transcode_status: fresh.transcode_status,
+      hls_url: fresh.hls_url,
+      url: fresh.url,
+      duration: fresh.duration,
+      width: fresh.width,
+      height: fresh.height,
+    })
+  } catch { /* try again next tick */ }
+}
+
+function stopPoll() {
+  clearInterval(pollT)
+  pollT = null
+}
+
+function startPoll() {
+  stopPoll()
+  pollT = setInterval(() => {
+    if (document.hidden) return
+    // Socket is live: events do the work, so only check every ~30s as a safety net.
+    if (connection.value === 'open' && Date.now() - lastPoll < 30000) return
+    lastPoll = Date.now()
+    refreshStatus()
+  }, 3000)
+}
+
+watch(
+  () => video.value?.transcode_status,
+  () => (inFlight() ? startPoll() : stopPoll())
+)
+
+/* ---- Load ---- */
 async function load() {
+  stopPoll()
   loading.value = true
   error.value = null
   try {
-    const [res, sess] = await Promise.all([
-      fetch(`/api/users/${encodeURIComponent(route.params.username)}/videos/${encodeURIComponent(route.params.id)}`),
-      getSession(),
-    ])
+    const [res, sess] = await Promise.all([fetch(videoUrl()), getSession()])
     if (!res.ok) throw new Error(res.status === 404 ? 'Video not found' : `HTTP ${res.status}`)
     video.value = await res.json()
     me.value = sess
@@ -51,6 +105,8 @@ async function load() {
         boosted.value = boosts.has(video.value.url)
       } catch { /* ignore */ }
     }
+
+    if (inFlight()) startPoll()
   } catch (e) {
     error.value = e.message
   } finally {
@@ -58,16 +114,21 @@ async function load() {
   }
 }
 
+/* ---- Actions ---- */
 async function toggleLike() {
-  if (!me.value || !video.value) return
-  if (liked.value) {
-    liked.value = false
-    video.value.like_count = Math.max(0, (video.value.like_count || 0) - 1)
-    try { await unlikeVideo(me.value.username, video.value.id) } catch { /* ignore */ }
-  } else {
-    liked.value = true
-    video.value.like_count = (video.value.like_count || 0) + 1
-    try { await likeVideo(me.value.username, video.value.id) } catch { /* ignore */ }
+  if (!me.value || !video.value || likeBusy.value) return
+  likeBusy.value = true
+  const wasLiked = liked.value
+  liked.value = !wasLiked
+  video.value.like_count = Math.max(0, (video.value.like_count || 0) + (wasLiked ? -1 : 1))
+  try {
+    if (wasLiked) await unlikeVideo(me.value.username, video.value.id)
+    else await likeVideo(me.value.username, video.value.id)
+  } catch {
+    liked.value = wasLiked
+    video.value.like_count = Math.max(0, (video.value.like_count || 0) + (wasLiked ? 1 : -1))
+  } finally {
+    likeBusy.value = false
   }
 }
 
@@ -143,13 +204,34 @@ function handleDocumentClick(e) {
   }
 }
 
+function handleKeydown(e) {
+  if (e.key === 'Escape') menuOpen.value = false
+}
+
+/* ---- Lifecycle ---- */
 onMounted(() => {
   load()
   document.addEventListener('click', handleDocumentClick)
+  document.addEventListener('keydown', handleKeydown)
+
+  offs = [
+    // Server says a video's status changed: refresh if it is this one.
+    on('video.status', (e) => {
+      if (video.value && String(e.video_id) === String(video.value.id)) refreshStatus()
+    }),
+    // Socket came back after a drop: we may have missed an event.
+    on('open', ({ reconnected }) => {
+      if (reconnected && video.value) refreshStatus()
+    }),
+  ]
 })
 
 onBeforeUnmount(() => {
+  stopPoll()
   document.removeEventListener('click', handleDocumentClick)
+  document.removeEventListener('keydown', handleKeydown)
+  offs.forEach(off => off())
+  offs = []
 })
 
 watch(() => [route.params.username, route.params.id], load)
@@ -166,10 +248,18 @@ watch(() => [route.params.username, route.params.id], load)
       <div style="border-radius: 20px; overflow: hidden;">
         <VideoPlayer
           v-if="video.hls_url || video.url"
+          :key="video.hls_url || video.url"
           :hls-src="video.hls_url"
           :fallback="video.url"
         />
-        <div v-else class="empty" style="border-radius: 20px;">Video is still processing.</div>
+        <div v-else class="empty" style="border-radius: 20px;">
+          <template v-if="video.transcode_status === 'failed'">
+            Processing failed.
+          </template>
+          <template v-else>
+            Video is {{ video.transcode_status || 'processing' }}… this page will update automatically.
+          </template>
+        </div>
       </div>
 
       <div>
@@ -179,14 +269,20 @@ watch(() => [route.params.username, route.params.id], load)
           </h1>
 
           <div v-if="isOwner" ref="ownerMenuWrap" style="position: relative;">
-            <button class="btn btn-ghost btn-sm" @click.stop="menuOpen = !menuOpen">
+            <button
+              class="btn btn-ghost btn-sm"
+              aria-label="Video options"
+              aria-haspopup="menu"
+              :aria-expanded="menuOpen"
+              @click.stop="menuOpen = !menuOpen"
+            >
               <Icon name="settings" :size="16" />
             </button>
-            <div v-if="menuOpen" class="owner-menu" @click="menuOpen = false">
-              <button class="owner-menu-item" @click="startEdit">
-                Edit title & description
+            <div v-if="menuOpen" class="owner-menu" role="menu" @click="menuOpen = false">
+              <button class="owner-menu-item" role="menuitem" @click="startEdit">
+                Edit title &amp; description
               </button>
-              <button class="owner-menu-item owner-menu-danger" @click="doDelete">
+              <button class="owner-menu-item owner-menu-danger" role="menuitem" @click="doDelete">
                 Delete video
               </button>
             </div>
@@ -208,7 +304,7 @@ watch(() => [route.params.username, route.params.id], load)
             <button
               class="btn btn-sm"
               :class="{ 'btn-primary': liked }"
-              :disabled="!me"
+              :disabled="!me || likeBusy"
               @click="toggleLike"
             >
               <Icon name="heart" :size="14" />

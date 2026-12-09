@@ -1,0 +1,235 @@
+#!/usr/bin/env perl
+# Cleans up old rows and orphaned files. Dry run unless --apply is given.
+#
+#   perl script/cleanup.pl [NAME] [--apply] [--min-age-hours N] [--max-delete N]
+#
+# NAME is an instance from instances/NAME.env. Without it the current
+# environment (FEDIVID_* variables) is used.
+use strict;
+use warnings;
+use FindBin;
+use Cwd qw(abs_path);
+
+my ($ROOT, $DIR);
+BEGIN {
+    $ROOT = abs_path("$FindBin::Bin/..");
+    $DIR  = $ENV{FEDIVID_INSTANCES_DIR} // "$ROOT/instances";
+    if (-d "$ROOT/local/lib/perl5") {
+        unshift @INC, "$ROOT/local/lib/perl5";
+    }
+    unshift @INC, "$ROOT/lib";
+}
+
+use Mojo::Base -strict, -signatures;
+use File::Find ();
+use File::Path qw(remove_tree);
+use File::Spec;
+use Getopt::Long qw(GetOptionsFromArray);
+
+my ($apply, $min_age_hours, $max_delete, $help) = (0, 24, 1000, 0);
+GetOptionsFromArray(\@ARGV,
+    'apply'           => \$apply,
+    'min-age-hours=f' => \$min_age_hours,
+    'max-delete=i'    => \$max_delete,
+    'help|h'          => \$help,
+) or usage(1);
+usage(0) if $help;
+
+my $name = shift @ARGV;
+die "unexpected arguments: @ARGV\n" if @ARGV;
+
+if (defined $name) {
+    die "instance name must match [a-z][a-z0-9_]{0,23}\n" unless $name =~ /\A[a-z][a-z0-9_]{0,23}\z/;
+    my $file = "$DIR/$name.env";
+    die "instance '$name' not found ($file)\n" unless -f $file;
+    load_env($file);
+}
+chdir $ROOT or die "cannot chdir to $ROOT: $!\n";
+
+require FediVid;
+my $app = FediVid->new;
+my $db  = $app->pg->db;
+
+my $base_dir = $app->config('upload_dir') // 'uploads';
+
+say $apply ? "=== APPLY MODE ===" : "=== DRY RUN (pass --apply to delete) ===";
+say "Instance: " . ($name // '(from environment)') . ", uploads: $base_dir";
+say "Only files and folders older than $min_age_hours hour(s) are touched.";
+say "";
+
+# --- 1. Completed deliveries older than 7 days ---
+table_cleanup(
+    'Completed deliveries older than 7 days',
+    "FROM deliveries
+      WHERE completed_at IS NOT NULL
+        AND completed_at < NOW() - INTERVAL '7 days'",
+);
+
+# --- 2. Expired rate-limit windows ---
+table_cleanup(
+    'Rate-limit rows older than 1 hour',
+    "FROM rate_limits
+      WHERE window_start < NOW() - INTERVAL '1 hour'",
+);
+
+# --- 3. Seen notifications older than 30 days ---
+table_cleanup(
+    'Seen notifications older than 30 days',
+    "FROM notifications
+      WHERE seen_at IS NOT NULL
+        AND seen_at < NOW() - INTERVAL '30 days'",
+);
+
+# --- 4. Remote actors not refreshed in 30 days (fetched again when needed) ---
+table_cleanup(
+    'Remote actors older than 30 days',
+    "FROM remote_actors
+      WHERE fetched_at < NOW() - INTERVAL '30 days'",
+);
+
+if (-d $base_dir) {
+    orphan_files();
+    orphan_hls_dirs();
+}
+else {
+    say "Upload dir does not exist: skipping file cleanup";
+}
+
+say "";
+say $apply ? "Done." : "Done. Nothing was deleted.";
+exit 0;
+
+# =========================================================================
+
+sub table_cleanup ($label, $from_where) {
+    my $count = $db->query("SELECT COUNT(*) AS n $from_where")->hash->{n};
+    say "$label: $count";
+    $db->query("DELETE $from_where") if $apply && $count;
+}
+
+# Absolute, cleaned-up version of a path, so stored and scanned paths compare equal.
+sub norm ($path) {
+    return undef unless defined $path && length $path;
+    my $abs = File::Spec->rel2abs($path);
+    return abs_path($abs) // File::Spec->canonpath($abs);
+}
+
+sub old_enough ($path) {
+    my $age_days = -M $path;
+    return defined $age_days && $age_days * 24 >= $min_age_hours;
+}
+
+sub orphan_files () {
+    my %known;
+    my $add = sub ($sql) {
+        for my $row (@{ $db->query($sql)->arrays }) {
+            my $p = norm($row->[0]);
+            $known{$p} = 1 if defined $p;
+        }
+    };
+    $add->('SELECT file_path   FROM videos        WHERE file_path   IS NOT NULL');
+    $add->('SELECT avatar_path FROM users         WHERE avatar_path IS NOT NULL');
+    $add->("SELECT poster_path FROM remote_videos WHERE poster_path IS NOT NULL AND poster_path <> ''");
+
+    my $prefix = norm($base_dir) . '/';
+    my $videos = $db->query('SELECT COUNT(*) AS n FROM videos')->hash->{n};
+    my $video_paths_inside = grep { index($_, $prefix) == 0 } keys %known;
+
+    if ($videos > 0 && !$video_paths_inside) {
+        say "Orphaned upload files: skipped (none of the stored file paths are inside $base_dir, so paths may not match)";
+        return;
+    }
+
+    my @orphans;
+    File::Find::find({
+        no_chdir => 1,
+        wanted   => sub {
+            my $path = $File::Find::name;
+            if (-d $path) {
+                $File::Find::prune = 1 if $path =~ m{/hls\z};   # handled by orphan_hls_dirs
+                return;
+            }
+            return unless -f $path;
+            my $n = norm($path);
+            return if $known{$n};
+            return unless old_enough($path);
+            push @orphans, $path;
+        },
+    }, $base_dir);
+
+    say "Orphaned upload files: " . scalar(@orphans);
+    if (@orphans > $max_delete) {
+        say "  more than --max-delete ($max_delete): refusing to delete any. Check the list, then raise --max-delete.";
+        say "  would delete: $_" for @orphans[0 .. ($max_delete < 20 ? $max_delete : 20) - 1];
+        return;
+    }
+    for my $f (@orphans) {
+        if ($apply) { unlink $f; say "  deleted: $f" }
+        else        { say "  would delete: $f" }
+    }
+}
+
+sub orphan_hls_dirs () {
+    my @dirs;
+    File::Find::find({
+        no_chdir => 1,
+        wanted   => sub {
+            my $path = $File::Find::name;
+            return unless -d $path;
+            if ($path =~ m{/([^/]+)/hls/(\d+)\z}) {
+                push @dirs, { path => $path, user => $1, id => $2 };
+                $File::Find::prune = 1;
+            }
+        },
+    }, $base_dir);
+
+    my @orphans;
+    for my $d (@dirs) {
+        # A folder belongs to a video when that video still exists (even while
+        # it is pending or processing).
+        my $video = $db->query(
+            'SELECT 1 FROM videos WHERE id = ? AND username = ?', $d->{id}, $d->{user}
+        )->array;
+        next if $video;
+        next unless old_enough($d->{path});
+        push @orphans, $d->{path};
+    }
+
+    say "Orphaned HLS directories: " . scalar(@orphans);
+    if (@orphans > $max_delete) {
+        say "  more than --max-delete ($max_delete): refusing to delete any.";
+        return;
+    }
+    for my $d (@orphans) {
+        if ($apply) { remove_tree($d); say "  deleted: $d" }
+        else        { say "  would delete: $d" }
+    }
+}
+
+sub load_env ($file) {
+    open my $fh, '<', $file or die "cannot read $file: $!\n";
+    while (my $line = <$fh>) {
+        chomp $line;
+        $line =~ s/\r\z//;
+        next if $line =~ /\A\s*(?:#|\z)/;
+        $line =~ s/\A\s*export\s+//;
+        next unless $line =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*\z/;
+        my ($k, $v) = ($1, $2);
+        if    ($v =~ /\A"(.*)"\z/s) { ($v = $1) =~ s/\\(["\\\$`])/$1/g }
+        elsif ($v =~ /\A'(.*)'\z/s) { $v = $1 }
+        $ENV{$k} = $v;
+    }
+    close $fh;
+}
+
+sub usage ($code) {
+    print <<'USAGE';
+Usage: perl script/cleanup.pl [NAME] [options]
+
+  NAME                 instance from instances/NAME.env (default: current environment)
+  --apply              really delete (default is a dry run)
+  --min-age-hours N    only touch files and folders older than N hours (default 24)
+  --max-delete N       refuse to delete more than N files or folders (default 1000)
+USAGE
+    exit $code;
+}

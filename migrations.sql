@@ -464,3 +464,100 @@ CREATE INDEX deliveries_failed_recent_idx
 
 -- 32 down
 DROP INDEX deliveries_failed_recent_idx;
+
+-- 33 up
+DROP TRIGGER IF EXISTS messages_notify ON messages;
+
+CREATE OR REPLACE FUNCTION notify_message_id() RETURNS TRIGGER AS $$
+BEGIN
+  PERFORM pg_notify('messages', jsonb_build_object('id', NEW.id)::text);
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER messages_notify AFTER INSERT ON messages
+  FOR EACH ROW EXECUTE FUNCTION notify_message_id();
+
+CREATE OR REPLACE FUNCTION notify_video_status() RETURNS TRIGGER AS $$
+BEGIN
+  PERFORM pg_notify('video_status', jsonb_build_object(
+    'video_id', NEW.id,
+    'username', NEW.username,
+    'transcode_status', NEW.transcode_status)::text);
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER videos_status_notify
+  AFTER UPDATE OF transcode_status, hls_dir ON videos
+  FOR EACH ROW
+  WHEN (OLD.transcode_status IS DISTINCT FROM NEW.transcode_status
+     OR OLD.hls_dir IS DISTINCT FROM NEW.hls_dir)
+  EXECUTE FUNCTION notify_video_status();
+
+CREATE OR REPLACE FUNCTION notify_notification() RETURNS TRIGGER AS $$
+BEGIN
+  PERFORM pg_notify('notifications',
+    jsonb_build_object('id', NEW.id, 'username', NEW.username)::text);
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER notifications_notify AFTER INSERT ON notifications
+  FOR EACH ROW EXECUTE FUNCTION notify_notification();
+
+-- 33 down
+DROP TRIGGER IF EXISTS notifications_notify ON notifications;
+DROP FUNCTION IF EXISTS notify_notification();
+DROP TRIGGER IF EXISTS videos_status_notify ON videos;
+DROP FUNCTION IF EXISTS notify_video_status();
+DROP TRIGGER IF EXISTS messages_notify ON messages;
+DROP FUNCTION IF EXISTS notify_message_id();
+
+-- 34 up
+CREATE INDEX IF NOT EXISTS comments_video_id_idx ON comments (video_id);
+CREATE INDEX IF NOT EXISTS announces_object_url_idx ON announces (object_url);
+-- 34 down
+DROP INDEX IF EXISTS comments_video_id_idx;
+DROP INDEX IF EXISTS announces_object_url_idx;
+
+-- 35 up
+CREATE INDEX IF NOT EXISTS announces_object_url_idx ON announces (object_url);
+CREATE INDEX IF NOT EXISTS comments_video_id_idx    ON comments (video_id);
+CREATE INDEX IF NOT EXISTS messages_unread_idx
+    ON messages (recipient_actor) WHERE read_at IS NULL;
+CREATE INDEX IF NOT EXISTS remote_videos_object_idx ON remote_videos (object_id, id);
+
+CREATE OR REPLACE FUNCTION notify_new_message() RETURNS TRIGGER AS $$
+BEGIN
+    PERFORM pg_notify('messages', json_build_object(
+        'id',         NEW.id,
+        'sender',     NEW.sender_actor,
+        'recipient',  NEW.recipient_actor,
+        'body',       CASE WHEN octet_length(NEW.body) < 6000 THEN NEW.body END,
+        'created_at', NEW.created_at
+    )::text);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 35 down
+DROP INDEX IF EXISTS announces_object_url_idx;
+DROP INDEX IF EXISTS comments_video_id_idx;
+DROP INDEX IF EXISTS messages_unread_idx;
+DROP INDEX IF EXISTS remote_videos_object_idx;
+
+CREATE OR REPLACE FUNCTION notify_new_message() RETURNS TRIGGER AS $$
+BEGIN
+    PERFORM pg_notify('messages', json_build_object(
+        'id',         NEW.id,
+        'sender',     NEW.sender_actor,
+        'recipient',  NEW.recipient_actor,
+        'body',       NEW.body,
+        'created_at', NEW.created_at
+    )::text);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 36 up
+ALTER TABLE users ADD COLUMN session_version INT NOT NULL DEFAULT 0;
+-- 36 down
+ALTER TABLE users DROP COLUMN session_version;

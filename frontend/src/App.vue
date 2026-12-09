@@ -1,8 +1,21 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import { RouterView, RouterLink, useRouter } from 'vue-router'
-import { getSession, logout, getNotifications, getInstance, openMessageSocket } from './api'
-import { emitMessage } from './lib/messageBus'
+import { getSession, logout, getInstance } from './api'
+import { connect, disconnect, on } from './lib/realtime'
+import { onMessage } from './lib/messageBus'
+import {
+  unseen,
+  startNotifications,
+  stopNotifications,
+  refresh as refreshNotifications,
+} from './stores/notifications'
+import {
+  unreadMessages,
+  handleIncoming,
+  refreshMessages,
+  resetMessages,
+} from './stores/messages'
 import { isDark, toggleTheme } from './lib/theme'
 import { fmtBadge } from './utils/format'
 import Icon from './components/Icon.vue'
@@ -10,63 +23,27 @@ import Avatar from './components/Avatar.vue'
 
 const router = useRouter()
 const me = ref(null)
-const unread = ref(0)
-const unreadMessages = ref(0)
 const userMenu = ref(false)
 const userMenuWrap = ref(null)
 const instance = ref({ name: 'FediVid', description: '' })
-let socket = null
 
-let lastUnreadRefresh = 0
-const UNREAD_REFRESH_MS = 30_000
+let offs = []   // unsubscribe functions for realtime events
 
-async function refresh(opts = {}) {
-  me.value = await getSession()
-  if (!me.value) {
-    unread.value = 0
-    unreadMessages.value = 0
-    return
-  }
-
-  const now = Date.now()
-  const stale = now - lastUnreadRefresh > UNREAD_REFRESH_MS
-  if (opts.force || stale) {
-    try {
-      unread.value = (await getNotifications(me.value.username)).unseen || 0
-      lastUnreadRefresh = now
-    } catch {
-      unread.value = 0
-    }
-  }
-}
-
-function connectSocket() {
-  if (socket) return
-  socket = openMessageSocket(onSocketMessage)
-}
-
-function closeSocket() {
-  if (socket) {
-    try { socket.close() } catch { /* ignore */ }
-    socket = null
-  }
-}
-
-function onSocketMessage(msg) {
-  emitMessage(msg)
-  const onMessages = router.currentRoute.value.path.startsWith('/messages')
-  if (!onMessages) {
-    unreadMessages.value += 1
-  }
+// Re-check the session. Keeps the current state if the request fails.
+async function refresh() {
+  try {
+    me.value = await getSession()
+  } catch { /* keep current state */ }
+  if (!me.value) resetMessages()
 }
 
 async function doLogout() {
-  closeSocket()
-  await logout()
+  disconnect()
+  stopNotifications()
+  try { await logout() } catch { /* ignore */ }
   me.value = null
   userMenu.value = false
-  unread.value = 0
-  unreadMessages.value = 0
+  resetMessages()
   router.push('/login')
 }
 
@@ -78,34 +55,65 @@ function handleDocumentClick(e) {
   }
 }
 
+// Messages may have arrived while the tab was hidden or the socket was down.
+function onVisible() {
+  if (document.visibilityState === 'visible' && me.value) refreshMessages()
+}
+
 onMounted(async () => {
-  const inst = await getInstance()
-  instance.value = inst
-  document.title = inst.name
+  try {
+    const inst = await getInstance()
+    instance.value = inst
+    document.title = inst.name
+  } catch { /* keep defaults */ }
 
   await refresh()
-  if (me.value) connectSocket()
+
+  offs = [
+    onMessage(handleIncoming),
+    on('unauthorized', () => { refresh() }),
+  ]
 
   document.addEventListener('click', handleDocumentClick)
+  document.addEventListener('visibilitychange', onVisible)
 })
 
-router.afterEach((to) => {
-  refresh({ force: to.path === '/notifications' })
-  if (to.path.startsWith('/messages')) {
-    unreadMessages.value = 0
+router.afterEach((to, from) => {
+  refresh()
+  if (to.path === '/notifications') refreshNotifications().catch(() => {})
+
+  // Resync the message badge when leaving the Messages page.
+  if (from.path.startsWith('/messages') && !to.path.startsWith('/messages')) {
+    refreshMessages()
   }
 })
 
-watch(me, (val) => {
-  if (val) connectSocket()
-  else closeSocket()
-})
+// Connect when a user is signed in, disconnect when not.
+watch(
+  () => me.value?.username,
+  (username) => {
+    if (username) {
+      connect()
+      startNotifications(username)
+      refreshMessages()
+    } else {
+      disconnect()
+      stopNotifications()
+      resetMessages()
+    }
+  }
+)
 
 onBeforeUnmount(() => {
-  closeSocket()
+  offs.forEach(off => off())
+  offs = []
+  disconnect()
+  stopNotifications()
   document.removeEventListener('click', handleDocumentClick)
+  document.removeEventListener('visibilitychange', onVisible)
 })
 </script>
+
 
 <template>
   <div style="min-height: 100vh; display: flex; flex-direction: column;">
@@ -145,7 +153,7 @@ onBeforeUnmount(() => {
 
           <RouterLink v-if="me" to="/notifications" class="icon-btn" title="Notifications">
             <Icon name="bell" :size="18" />
-            <span v-if="unread" class="badge-dot">{{ fmtBadge(unread) }}</span>
+            <span v-if="unseen" class="badge-dot">{{ fmtBadge(unseen) }}</span>
           </RouterLink>
 
           <RouterLink v-if="me" to="/upload" class="btn btn-primary btn-sm" style="margin-left: 0.25rem;">
@@ -190,7 +198,7 @@ onBeforeUnmount(() => {
 
     <!-- Main -->
     <main class="main">
-      <RouterView @marked-seen="() => refresh({ force: true })" />
+      <RouterView @marked-seen="() => refreshNotifications().catch(() => {})" />
     </main>
 
     <!-- Mobile bottom nav -->
@@ -221,7 +229,7 @@ onBeforeUnmount(() => {
       <RouterLink to="/notifications" class="mobile-link" :class="{ active: $route.path === '/notifications' }">
         <span class="mobile-icon">
           <Icon name="bell" :size="20" />
-          <span v-if="unread" class="badge-dot">{{ fmtBadge(unread) }}</span>
+          <span v-if="unseen" class="badge-dot">{{ fmtBadge(unseen) }}</span>
         </span>
         <span>Alerts</span>
       </RouterLink>

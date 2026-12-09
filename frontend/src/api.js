@@ -333,25 +333,19 @@ export async function boost(username, objectUrl) {
 }
 
 export async function unboost(username, objectUrl) {
-  const list = await fetch(
-    `${API_BASE}/api/users/${encodeURIComponent(username)}/announces`,
-    { credentials: 'include' }
-  ).then(r => r.json())
-
-  const match = (list.items || []).find(a => a.object === objectUrl)
-  if (!match) return { ok: 1 }
-
+  const params = new URLSearchParams({ object: objectUrl })
   const res = await fetch(
-    `${API_BASE}/api/users/${encodeURIComponent(username)}/announces/${match.id}`,
+    `${API_BASE}/api/users/${encodeURIComponent(username)}/announces?${params}`,
     { method: 'DELETE', credentials: 'include' }
   )
+  if (res.status === 404) return { ok: 1 }
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return await res.json()
 }
 
 export async function getMyBoosts(username) {
   const res = await fetch(
-    `${API_BASE}/api/users/${encodeURIComponent(username)}/announces`,
+    `${API_BASE}/api/users/${encodeURIComponent(username)}/announces?limit=1000`,
     { credentials: 'include' }
   )
   if (!res.ok) return new Set()
