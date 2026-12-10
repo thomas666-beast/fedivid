@@ -11,8 +11,6 @@ use FediVid::Signature qw(sign_request);
 use Crypt::OpenSSL::RSA;
 use Mojo::JSON qw(encode_json decode_json);
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
 local $ENV{FEDIVID_ALLOW_INSECURE_FETCH} = 1;
 
@@ -124,7 +122,10 @@ $pg->db->query(
 
 # Fire an Update
 {
-    my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
+    # Sign against the test server's absolute URL so the signed Host header is
+    # the one that is actually sent.
+    my $url = $t->ua->server->url->clone->path('/users/alice/inbox');
+    my $tx  = $t->ua->build_tx(POST => $url);
     $tx->req->headers->content_type('application/activity+json');
     $tx->req->body(encode_json({
         '@context' => 'https://www.w3.org/ns/activitystreams',
@@ -140,12 +141,14 @@ $pg->db->query(
     }));
     sign_request($tx->req, $remote_key, $remote_priv);
     $t->ua->start($tx);
-    is $tx->res->code, 202, 'inbound Update accepted';
+    is $tx->res->code, 202, 'inbound Update accepted'
+        or diag 'response: ' . ($tx->res->body // '');
+
 
     my $row = $pg->db->query(
         'SELECT title, description FROM remote_videos WHERE object_id = ?',
         'https://remote.test/videos/xyz.mp4'
-    )->hash;
+    )->hash // {};
     is $row->{title}, 'Updated remote title', 'title updated';
     is $row->{description}, 'Updated remote description', 'description updated';
 }

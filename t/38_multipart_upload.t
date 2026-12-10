@@ -10,8 +10,6 @@ use FediVid::Password qw(hash_password);
 use Mojo::File qw(path);
 use File::Path qw(remove_tree);
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 local $ENV{FEDIVID_UPLOAD_DIR} = '/tmp/fedivid-test-uploads-mp';
 
 remove_tree('/tmp/fedivid-test-uploads-mp');

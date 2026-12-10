@@ -11,16 +11,20 @@ use Crypt::OpenSSL::RSA;
 use Mojo::JSON qw(encode_json decode_json);
 use Mojo::File qw(path);
 use Mojo::Util qw(b64_encode);
+use Mojo::Transaction::HTTP;
 use File::Path qw(remove_tree);
+
 
 {
     package FakeUA;
     use Mojo::Base -strict, -signatures;
     sub new ($class) { bless { sent => [] }, $class }
-    sub build_tx ($self, $method, $url) {
+    sub build_tx ($self, $method, $url, @rest) {
         my $tx = Mojo::Transaction::HTTP->new;
         $tx->req->method($method);
         $tx->req->url->parse($url);
+        my $headers = shift @rest if ref $rest[0] eq 'HASH';
+        $tx->req->headers->from_hash($headers) if $headers;
         return $tx;
     }
     sub start ($self, $tx) {
@@ -33,32 +37,36 @@ use File::Path qw(remove_tree);
     sub sent ($self) { @{ $self->{sent} } }
 }
 
+
 package main;
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
+
 local $ENV{FEDIVID_UPLOAD_DIR} = '/tmp/fedivid-test-uploads';
 local $ENV{FEDIVID_DISABLE_DELIVERY} = 1;
 
+
 remove_tree('/tmp/fedivid-test-uploads');
+
 
 my $t  = Test::Mojo->new('FediVid');
 my $pg = setup_test_db($t->app);
 
-local $ENV{FEDIVID_ADMIN_SECRET} = 'test-admin-token';
 
 $t->post_ok('/api/users',
     { 'X-Admin-Token' => 'test-admin-token' },
     json => { username => 'alice' }, )
   ->status_is(201);
 
+
 my $alice = $pg->db->query(
     'SELECT private_key_pem, public_key_pem FROM users WHERE username = ?',
     'alice'
 )->hash;
 
+
 my $fake = FakeUA->new;
 $t->app->ua($fake);
+
 
 my $sample = '/tmp/fedivid-test-upload.mp4';
 system('ffmpeg', '-y', '-loglevel', 'error',
@@ -71,14 +79,17 @@ my $video_bytes = do {
     local $/; <$fh>;
 };
 
+
 my $key_id = 'http://localhost:3000/users/alice#main-key';
 
-sub signed_post_json {
-    my ($path, $payload, $key_override) = @_;
-    my $body = encode_json($payload);
-    my $tx   = $t->ua->build_tx(POST => $path);
+
+# Sign against the test server's absolute URL so the signed Host header is the
+# one that is actually sent.
+sub signed_post_json ($path, $payload, $key_override = undef) {
+    my $url = $t->ua->server->url->clone->path($path);
+    my $tx  = $t->ua->build_tx(POST => $url);
     $tx->req->headers->content_type('application/activity+json');
-    $tx->req->body($body);
+    $tx->req->body(encode_json($payload));
     sign_request(
         $tx->req,
         $key_override // $key_id,
@@ -88,81 +99,92 @@ sub signed_post_json {
     return $tx;
 }
 
-# --- Unsigned upload → 401 ---
+
+# --- Unsigned upload -> 401 ---
 $t->post_ok('/users/alice/videos', json => { title => 'x' })
   ->status_is(401)
   ->json_is('/error', 'unauthorized');
 
-# --- Signed upload → 201 ---
+
+# --- Signed upload -> 201 ---
 my $tx = signed_post_json('/users/alice/videos', {
     title        => 'First test video',
     description  => 'A tiny video',
     content_type => 'video/mp4',
     data         => b64_encode($video_bytes, ''),
 });
-is $tx->res->code, 201, 'signed upload accepted';
-my $resp = $tx->res->json;
+is $tx->res->code, 201, 'signed upload accepted'
+    or diag 'response: ' . ($tx->res->body // '');
+my $resp = $tx->res->json // {};
 is $resp->{type},      'Video',           'response type is Video';
 is $resp->{name},      'First test video','response name matches';
 is $resp->{summary},   'A tiny video',    'response summary matches';
 is $resp->{mediaType}, 'video/mp4',       'response mediaType matches';
-like $resp->{id}, qr{^http://localhost:3000/users/alice/videos/},
+like $resp->{id} // '', qr{^http://localhost:3000/users/alice/videos/},
     'response id matches pattern';
 is $resp->{width},  320, 'response width matches';
 is $resp->{height}, 240, 'response height matches';
-cmp_ok $resp->{duration}, '>', 0, 'response duration positive';
+cmp_ok $resp->{duration} // 0, '>', 0, 'response duration positive';
+
 
 # --- Upload does not immediately deliver Create ---
 is scalar($fake->sent), 0,
     'no outbound delivery on upload (transcode deferred)';
 
+
 # --- Metadata stored ---
 my $row = $pg->db->query(
     'SELECT * FROM videos WHERE username = ?', 'alice'
-)->hash;
-ok $row, 'video row exists';
+)->hash // {};
+ok $row->{id}, 'video row exists';
 is $row->{title},        'First test video', 'title stored';
 is $row->{description},  'A tiny video',     'description stored';
 is $row->{content_type}, 'video/mp4',        'content type stored';
-is $row->{size_bytes} + 0, length($video_bytes), 'size stored';
-is $row->{width}  + 0, 320, 'width stored';
-is $row->{height} + 0, 240, 'height stored';
-cmp_ok $row->{duration_seconds} + 0, '>', 0, 'duration stored';
+is +($row->{size_bytes} // 0) + 0, length($video_bytes), 'size stored';
+is +($row->{width}  // 0) + 0, 320, 'width stored';
+is +($row->{height} // 0) + 0, 240, 'height stored';
+cmp_ok +($row->{duration_seconds} // 0) + 0, '>', 0, 'duration stored';
+
 
 # --- Transcode status is pending ---
 is $row->{transcode_status}, 'pending', 'status is pending after upload';
 ok !$row->{hls_dir}, 'no hls_dir yet';
 
+
 # --- File on disk ---
-# Note: the upload path runs `_faststart`, which rearranges the MP4 metadata
-# (moov atom moved before mdat). So the file on disk is no longer byte-identical
-# to the uploaded bytes — it's a valid MP4 with faststart applied.
-ok -f $row->{file_path}, 'file exists on disk';
-like path($row->{file_path})->slurp, qr/^....ftyp/, 'file content is a valid MP4';
+# The upload path runs `_faststart`, which moves the MP4 moov atom before mdat,
+# so the file on disk is a valid MP4 but not byte-identical to the upload.
+my $file_path = $row->{file_path} // '';
+ok -f $file_path, 'file exists on disk';
+like(-f $file_path ? path($file_path)->slurp : '', qr/^....ftyp/,
+    'file content is a valid MP4');
+
 
 # --- Outbox contains Create ---
 my $outbox = $pg->db->query(
     'SELECT activity FROM outbox_activities WHERE username = ?', 'alice'
 )->hash;
 ok $outbox, 'outbox row exists';
-my $activity = decode_json($outbox->{activity});
+my $activity = $outbox ? decode_json($outbox->{activity}) : {};
 is $activity->{type},         'Create',           'activity type is Create';
 is $activity->{object}{type}, 'Video',            'object type is Video';
 is $activity->{object}{name}, 'First test video', 'object name matches';
 is $activity->{object}{width},  320, 'activity width matches';
 is $activity->{object}{height}, 240, 'activity height matches';
 
-# --- Missing title → 400 ---
+
+# --- Missing title -> 400 ---
 {
     my $tx = signed_post_json('/users/alice/videos', {
         content_type => 'video/mp4',
         data         => b64_encode($video_bytes, ''),
     });
     is $tx->res->code, 400, 'missing title rejected';
-    is $tx->res->json->{error}, 'missing_title', 'error is missing_title';
+    is +($tx->res->json // {})->{error}, 'missing_title', 'error is missing_title';
 }
 
-# --- Invalid content type → 415 ---
+
+# --- Invalid content type -> 415 ---
 {
     my $tx = signed_post_json('/users/alice/videos', {
         title        => 'not a video',
@@ -170,10 +192,11 @@ is $activity->{object}{height}, 240, 'activity height matches';
         data         => b64_encode($video_bytes, ''),
     });
     is $tx->res->code, 415, 'non-video rejected';
-    is $tx->res->json->{error}, 'invalid_content_type', 'error type correct';
+    is +($tx->res->json // {})->{error}, 'invalid_content_type', 'error type correct';
 }
 
-# --- Upload that claims to be a video but isn't → 415 ---
+
+# --- Upload that claims to be a video but isn't -> 415 ---
 {
     my $tx = signed_post_json('/users/alice/videos', {
         title        => 'not actually a video',
@@ -181,10 +204,11 @@ is $activity->{object}{height}, 240, 'activity height matches';
         data         => b64_encode('this is just text', ''),
     });
     is $tx->res->code, 415, 'non-video rejected by ffprobe';
-    is $tx->res->json->{error}, 'invalid_video', 'error is invalid_video';
+    is +($tx->res->json // {})->{error}, 'invalid_video', 'error is invalid_video';
 }
 
-# --- Wrong keyId → 401 ---
+
+# --- Wrong keyId -> 401 ---
 {
     my $tx = signed_post_json(
         '/users/alice/videos',
@@ -198,9 +222,11 @@ is $activity->{object}{height}, 240, 'activity height matches';
     is $tx->res->code, 401, 'wrong keyId rejected';
 }
 
+
 # --- Unknown user ---
 $t->post_ok('/users/nobody/videos', json => { title => 'hi' })
   ->status_is(404);
+
 
 # --- Run the worker as a subprocess against the pending video ---
 {
@@ -210,37 +236,43 @@ $t->post_ok('/users/nobody/videos', json => { title => 'hi' })
     my $exit = $? >> 8;
     is $exit, 0, "worker exited cleanly (output: $out)";
 
+
     my $after = $pg->db->query(
         'SELECT transcode_status, hls_dir FROM videos WHERE id = ?',
         $row->{id}
-    )->hash;
+    )->hash // {};
     is $after->{transcode_status}, 'ready', 'worker set status to ready';
     ok $after->{hls_dir}, 'worker set hls_dir';
-    ok -f "$after->{hls_dir}/master.m3u8", 'master playlist exists';
+    ok -f "" . ($after->{hls_dir} // '') . "/master.m3u8", 'master playlist exists';
 }
+
 
 # --- Master playlist served ---
 {
     my $after = $pg->db->query(
         'SELECT hls_dir FROM videos WHERE id = ?', $row->{id}
-    )->hash;
+    )->hash // {};
+
 
     $t->get_ok("/users/alice/videos/$row->{id}/hls/master.m3u8")
       ->status_is(200)
       ->content_type_like(qr{application/vnd\.apple\.mpegurl})
       ->content_like(qr/#EXTM3U/);
 
-    # --- Segment served ---
-    my @segments = glob("$after->{hls_dir}/360p/seg*.ts");
-    ok @segments, 'found 360p segments';
-    my ($seg_basename) = $segments[0] =~ m{/([^/]+)\z};
 
-    $t->get_ok("/users/alice/videos/$row->{id}/hls/360p/$seg_basename")
+    # --- Segment served ---
+    my @segments = glob(($after->{hls_dir} // '') . "/360p/seg*.ts");
+    ok @segments, 'found 360p segments';
+    my ($seg_basename) = ($segments[0] // '') =~ m{/([^/]+)\z};
+
+
+    $t->get_ok("/users/alice/videos/$row->{id}/hls/360p/" . ($seg_basename // 'none'))
       ->status_is(200)
       ->content_type_is('video/MP2T');
 }
 
-# --- HLS for non-ready video → 404 ---
+
+# --- HLS for non-ready video -> 404 ---
 {
     $pg->db->query(
         "INSERT INTO videos (username, title, content_type, file_path, size_bytes,
@@ -253,28 +285,34 @@ $t->post_ok('/users/nobody/videos', json => { title => 'hi' })
         "SELECT id FROM videos WHERE title = 'pending video'"
     )->hash->{id};
 
+
     $t->get_ok("/users/alice/videos/$id/hls/master.m3u8")
       ->status_is(404);
 }
 
+
 # --- Serve the original video ---
-my ($video_path) = $row->{file_path} =~ m{/([^/]+)\z};
+my ($video_path) = $file_path =~ m{/([^/]+)\z};
 ok $video_path, 'extracted video path from DB';
 
-$t->get_ok("/users/alice/videos/$video_path")
+
+$t->get_ok("/users/alice/videos/" . ($video_path // 'none'))
   ->status_is(200)
   ->content_type_is('video/mp4')
   ->content_like(qr/^....ftyp/)       # MP4 magic (moov first, faststart-applied)
   ->header_is('Accept-Ranges' => 'bytes');
+
 
 # --- Path traversal rejected ---
 $t->get_ok('/users/alice/videos/bad;name.mp4')
   ->status_is(400)
   ->json_is('/error', 'invalid_filename');
 
+
 # --- Unknown file for known user ---
 $t->get_ok('/users/alice/videos/nonexistent.mp4')
   ->status_is(404)
   ->json_is('/error', 'not_found');
+
 
 done_testing();

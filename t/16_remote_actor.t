@@ -5,21 +5,35 @@ use lib "$FindBin::Bin/../lib";
 use FediVid::RemoteActor;
 use Mojo::Transaction::HTTP;
 
+
 local $ENV{FEDIVID_ALLOW_INSECURE_FETCH} = 1;
+
 
 package MockUA {
     use Mojo::Base -strict, -signatures;
+
 
     sub new ($class, %routes) {
         bless { routes => \%routes, hits => {} }, $class;
     }
 
-    sub get ($self, $url, @rest) {
+
+    # Mirrors Mojo::UserAgent->build_tx: (METHOD, URL, [\%headers], [body...])
+    sub build_tx ($self, $method, $url, @rest) {
+        my $tx = Mojo::Transaction::HTTP->new;
+        $tx->req->method($method);
+        $tx->req->url->parse($url);
+        my $headers = shift @rest if ref $rest[0] eq 'HASH';
+        $tx->req->headers->from_hash($headers) if $headers;
+        return $tx;
+    }
+
+
+    # Mirrors Mojo::UserAgent->start: fills in the response and returns the tx.
+    sub start ($self, $tx) {
+        my $url = $tx->req->url->clone->fragment(undef)->to_string;
         $self->{hits}{$url}++;
 
-        my $tx = Mojo::Transaction::HTTP->new;
-        $tx->req->method('GET');
-        $tx->req->url->parse($url);
 
         my $handler = $self->{routes}{$url};
         if (!$handler) {
@@ -33,13 +47,22 @@ package MockUA {
             $tx->res->body($body);
         }
 
+
         return $tx;
     }
+
+
+    sub get ($self, $url, @rest) {
+        return $self->start($self->build_tx(GET => $url, @rest));
+    }
+
 
     sub hits ($self, $url) { $self->{hits}{$url} // 0 }
 }
 
+
 package main;
+
 
 use Test::Mojo;
 use Mojo::JSON qw(encode_json);
@@ -47,11 +70,10 @@ use lib "$FindBin::Bin/lib";
 use TestDB qw(setup_test_db);
 use FediVid;
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 
 my $t  = Test::Mojo->new('FediVid');
 my $pg = setup_test_db($t->app);
+
 
 my $bob_actor = <<'JSON';
 {
@@ -66,13 +88,16 @@ my $bob_actor = <<'JSON';
 }
 JSON
 
+
 my $nokey_actor = '{"id":"http://127.0.0.1:9999/users/nokey","type":"Person"}';
+
 
 my $ua = MockUA->new(
     'http://127.0.0.1:9999/users/bob'    => sub { (200, 'application/activity+json', $bob_actor) },
     'http://127.0.0.1:9999/users/nokey'  => sub { (200, 'application/activity+json', $nokey_actor) },
     'http://127.0.0.1:9999/users/broken' => sub { (200, 'text/plain', 'not json') },
 );
+
 
 # --- Happy path ---
 {
@@ -87,6 +112,7 @@ my $ua = MockUA->new(
     is $ua->hits('http://127.0.0.1:9999/users/bob'), 1, 'one HTTP hit';
 }
 
+
 # --- Cache hit ---
 {
     my ($actor, $err) = FediVid::RemoteActor::fetch(
@@ -95,6 +121,7 @@ my $ua = MockUA->new(
     ok $actor, 'second fetch returns actor from cache';
     is $ua->hits('http://127.0.0.1:9999/users/bob'), 1, 'no additional HTTP hit';
 }
+
 
 # --- Missing publicKey ---
 {
@@ -105,6 +132,7 @@ my $ua = MockUA->new(
     like $err, qr/publicKey/, 'error mentions publicKey';
 }
 
+
 # --- Non-JSON ---
 {
     my ($actor, $err) = FediVid::RemoteActor::fetch(
@@ -112,6 +140,7 @@ my $ua = MockUA->new(
     );
     ok !$actor, 'fails on non-JSON response';
 }
+
 
 # --- 404 ---
 {
@@ -121,6 +150,7 @@ my $ua = MockUA->new(
     ok !$actor, 'fails on 404';
     like $err, qr/404/, 'error mentions 404';
 }
+
 
 # --- Expiry ---
 {
@@ -136,6 +166,7 @@ my $ua = MockUA->new(
     is $ua->hits('http://127.0.0.1:9999/users/bob'), 2, 'HTTP hit again';
 }
 
+
 # --- URL guard active when insecure fetch disabled ---
 {
     local $ENV{FEDIVID_ALLOW_INSECURE_FETCH} = 0;
@@ -145,5 +176,6 @@ my $ua = MockUA->new(
     ok !$actor, 'private IP rejected';
     like $err, qr/URL rejected/, 'error mentions URL';
 }
+
 
 done_testing();

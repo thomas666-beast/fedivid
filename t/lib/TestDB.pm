@@ -3,6 +3,18 @@ use Mojo::Base -strict, -signatures;
 use Exporter 'import';
 our @EXPORT_OK = qw(setup_test_db);
 
+BEGIN {
+    # Test defaults: the app is configured from the environment only.
+    $ENV{MOJO_MODE}                //= 'development';
+    $ENV{FEDIVID_ADMIN_SECRET}     //= 'test-admin-token';
+    $ENV{FEDIVID_SESSION_SECRET}   //= 'test-session-secret';
+    $ENV{FEDIVID_SCHEME}           //= 'http';
+    $ENV{FEDIVID_DOMAIN}           //= 'localhost:3000';
+    $ENV{FEDIVID_BASE_URL}         //= 'http://localhost:3000';
+    $ENV{FEDIVID_ALLOW_SIGNUP}     //= 1;
+    $ENV{FEDIVID_KNOWN_INSTANCES}  //= 'localhost:3001,localhost:3002';
+}
+
 sub setup_test_db ($app) {
     my $pg = $app->pg;
     $pg->db->query('DROP TABLE IF EXISTS worker_heartbeats CASCADE');

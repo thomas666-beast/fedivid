@@ -9,8 +9,6 @@ use FediVid;
 use FediVid::Password qw(hash_password);
 use Mojo::JSON qw(encode_json);
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
 
 my $t  = Test::Mojo->new('FediVid');

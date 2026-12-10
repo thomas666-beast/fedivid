@@ -12,10 +12,10 @@ use Crypt::OpenSSL::RSA;
 use Mojo::JSON qw(encode_json decode_json);
 use Mojo::Transaction::HTTP;
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
+
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
 local $ENV{FEDIVID_ALLOW_INSECURE_FETCH} = 1;
+
 
 {
     package RecordingUA;
@@ -24,54 +24,65 @@ local $ENV{FEDIVID_ALLOW_INSECURE_FETCH} = 1;
     sub set_route ($self, $url, $body, $ctype = 'application/activity+json') {
         $self->{routes}{$url} = { body => $body, ctype => $ctype };
     }
-    sub build_tx ($self, $method, $url) {
+    sub build_tx ($self, $method, $url, @rest) {
         my $tx = Mojo::Transaction::HTTP->new;
         $tx->req->method($method);
         $tx->req->url->parse($url);
+        my $headers = shift @rest if ref $rest[0] eq 'HASH';
+        $tx->req->headers->from_hash($headers) if $headers;
         return $tx;
     }
-    sub get ($self, $url, @rest) {
-        my $tx = Mojo::Transaction::HTTP->new;
-        $tx->req->method('GET');
-        $tx->req->url->parse($url);
-        my $r = $self->{routes}{$url};
-        if ($r) {
-            $tx->res->code(200);
-            $tx->res->headers->content_type($r->{ctype});
-            $tx->res->body($r->{body});
-        } else {
-            $tx->res->code(404);
-            $tx->res->headers->content_type('text/plain');
-            $tx->res->body('not found');
-        }
-        return $tx;
-    }
+    # GETs are answered from the configured routes (404 otherwise);
+    # everything else is acknowledged.
     sub start ($self, $tx) {
+        if ($tx->req->method eq 'GET') {
+            my $url = $tx->req->url->clone->fragment(undef)->to_string;
+            my $r   = $self->{routes}{$url};
+            if ($r) {
+                $tx->res->code(200);
+                $tx->res->headers->content_type($r->{ctype});
+                $tx->res->body($r->{body});
+            } else {
+                $tx->res->code(404);
+                $tx->res->headers->content_type('text/plain');
+                $tx->res->body('not found');
+            }
+            return $tx;
+        }
         $tx->res->code(202);
         $tx->res->headers->content_type('application/json');
         $tx->res->body('{"status":"ok"}');
         return $tx;
     }
+    sub get ($self, $url, @rest) {
+        return $self->start($self->build_tx(GET => $url, @rest));
+    }
 }
+
 
 package main;
 
+
 my $t  = Test::Mojo->new('FediVid');
 my $pg = setup_test_db($t->app);
+
 
 $t->post_ok('/api/users',
     { 'X-Admin-Token' => 'test-admin-token' },
     json => { username => 'alice' },
 )->status_is(201);
 
+
 $pg->db->query(
     'UPDATE users SET password_hash = ? WHERE username = ?',
     hash_password('alicepass1'), 'alice'
 );
 
+
 $t->post_ok('/api/sessions', json => {
     username => 'alice', password => 'alicepass1',
 })->status_is(200);
+
 
 # Alice has a local video
 $pg->db->query(
@@ -87,14 +98,17 @@ my $video_id = $pg->db->query(
     "SELECT id FROM videos WHERE username = 'alice'"
 )->hash->{id};
 
+
 # --- Local comment still works ---
 $t->post_ok("/api/users/alice/videos/$video_id/comments", json => {
     body => 'local comment',
 })->status_is(201)->json_is('/is_remote', 0);
 
+
 $t->get_ok("/api/users/alice/videos/$video_id/comments")
   ->status_is(200)
   ->json_is('/totalItems', 1);
+
 
 # --- Inbound remote comment ---
 my $remote_rsa  = Crypt::OpenSSL::RSA->generate_key(2048);
@@ -102,6 +116,7 @@ my $remote_priv = $remote_rsa->get_private_key_string();
 my $remote_pub  = $remote_rsa->get_public_key_x509_string();
 my $actor_url   = 'https://remote.test/users/bob';
 my $remote_key  = 'https://remote.test/users/bob#main-key';
+
 
 $pg->db->query(
     'INSERT INTO remote_actors (url, actor, public_key, fetched_at)
@@ -120,37 +135,52 @@ $pg->db->query(
     $remote_pub,
 );
 
-my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
-$tx->req->headers->content_type('application/activity+json');
-$tx->req->body(encode_json({
-    '@context' => 'https://www.w3.org/ns/activitystreams',
-    id         => 'https://remote.test/activities/1',
-    type       => 'Create',
-    actor      => $actor_url,
-    object     => {
-        id           => 'https://remote.test/notes/1',
-        type         => 'Note',
-        attributedTo => $actor_url,
-        inReplyTo    => 'http://localhost:3000/users/alice/videos/abc.mp4',
-        content      => 'nice video!',
-    },
-}));
-sign_request($tx->req, $remote_key, $remote_priv);
-$t->ua->start($tx);
-is $tx->res->code, 202, 'remote comment accepted';
+
+# Sign against the test server's absolute URL so the signed Host header is the
+# one that is actually sent. A separate user agent keeps the test's cookie jar
+# (alice's session) out of the signed request.
+sub signed_post ($path, $payload) {
+    my $url = $t->ua->server->url->clone->path($path);
+    my $tx  = $t->ua->build_tx(POST => $url);
+    $tx->req->headers->content_type('application/activity+json');
+    $tx->req->body(encode_json($payload));
+    sign_request($tx->req, $remote_key, $remote_priv);
+    $t->ua->start($tx);
+    return $tx;
+}
+
+
+{
+    my $tx = signed_post('/users/alice/inbox', {
+        '@context' => 'https://www.w3.org/ns/activitystreams',
+        id         => 'https://remote.test/activities/1',
+        type       => 'Create',
+        actor      => $actor_url,
+        object     => {
+            id           => 'https://remote.test/notes/1',
+            type         => 'Note',
+            attributedTo => $actor_url,
+            inReplyTo    => 'http://localhost:3000/users/alice/videos/abc.mp4',
+            content      => 'nice video!',
+        },
+    });
+    is $tx->res->code, 202, 'remote comment accepted'
+        or diag 'response: ' . ($tx->res->body // '');
+}
+
 
 $t->get_ok("/api/users/alice/videos/$video_id/comments")
   ->status_is(200)
   ->json_is('/totalItems', 2)
   ->json_is('/items/1/body', 'nice video!')
   ->json_is('/items/1/is_remote', 1);
-like $t->tx->res->json->{items}[1]{username}, qr/remote\.test/, 'shows remote author';
+like +(($t->tx->res->json // {})->{items}[1] // {})->{username} // '',
+    qr/remote\.test/, 'shows remote author';
+
 
 # --- Duplicate is idempotent ---
 {
-    my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
-    $tx->req->headers->content_type('application/activity+json');
-    $tx->req->body(encode_json({
+    signed_post('/users/alice/inbox', {
         type   => 'Create',
         actor  => $actor_url,
         object => {
@@ -160,13 +190,13 @@ like $t->tx->res->json->{items}[1]{username}, qr/remote\.test/, 'shows remote au
             inReplyTo    => 'http://localhost:3000/users/alice/videos/abc.mp4',
             content      => 'nice video!',
         },
-    }));
-    sign_request($tx->req, $remote_key, $remote_priv);
-    $t->ua->start($tx);
+    });
+
 
     $t->get_ok("/api/users/alice/videos/$video_id/comments")
       ->json_is('/totalItems', 2);
 }
+
 
 # --- Outbound comment on a remote video ---
 {
@@ -179,6 +209,7 @@ like $t->tx->res->json->{items}[1]{username}, qr/remote\.test/, 'shows remote au
         'Remote video',
         'https://remote.test/users/bob/videos/xyz.mp4',
     );
+
 
     $pg->db->query(
         "INSERT INTO videos
@@ -193,6 +224,7 @@ like $t->tx->res->json->{items}[1]{username}, qr/remote\.test/, 'shows remote au
         "SELECT id FROM videos WHERE title = 'Stub remote video'"
     )->hash->{id};
 
+
     my $remote_actor_json = encode_json({
         id    => $actor_url,
         type  => 'Person',
@@ -204,25 +236,30 @@ like $t->tx->res->json->{items}[1]{username}, qr/remote\.test/, 'shows remote au
         },
     });
 
+
     my $ua = RecordingUA->new;
     $ua->set_route($actor_url, $remote_actor_json);
     $t->app->ua($ua);
+
 
     $t->post_ok("/api/users/alice/videos/$stub_id/comments", json => {
         body => 'from alice to the remote',
     })->status_is(201);
 
+
     my $delivery = $pg->db->query(
         "SELECT * FROM deliveries WHERE username = 'alice' ORDER BY id DESC LIMIT 1"
     )->hash;
     ok $delivery, 'delivery queued';
-    is $delivery->{inbox_url}, 'https://remote.test/users/bob/inbox', 'inbox correct';
+    is +($delivery // {})->{inbox_url}, 'https://remote.test/users/bob/inbox', 'inbox correct';
 
-    my $activity = decode_json($delivery->{activity});
+
+    my $activity = $delivery ? decode_json($delivery->{activity}) : {};
     is $activity->{type}, 'Create', 'activity is Create';
     is $activity->{object}{type}, 'Note', 'object is Note';
     is $activity->{object}{inReplyTo}, 'https://remote.test/users/bob/videos/xyz.mp4',
         'inReplyTo points at the remote video';
 }
+
 
 done_testing();

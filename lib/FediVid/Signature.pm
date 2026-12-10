@@ -67,26 +67,33 @@ sub sign_request ($req, $key_id, $private_pem) {
 }
 
 # Reads the signature parameters from the Signature header, or from an
-# Authorization: Signature header.
+# Authorization: Signature header. Returns (\%params, undef) or (undef, $error).
 sub _params ($req) {
     my $raw = $req->headers->header('Signature');
+
     unless (defined $raw && length $raw) {
-        $raw = $req->headers->header('Authorization') // '';
-        return undef unless $raw =~ s/\A\s*Signature\s+//i;
+        my $auth = $req->headers->header('Authorization');
+        return (undef, 'missing Signature or Authorization header')
+            unless defined $auth && length $auth;
+        return (undef, 'Authorization is not a Signature header')
+            unless $auth =~ s/\A\s*Signature\s+//i;
+        $raw = $auth;
     }
+
     my %p;
     while ($raw =~ /(\w+)="([^"]*)"/g) { $p{$1} = $2 }
-    return \%p;
+    return (\%p, undef);
 }
 
 # The keyId named in the request's signature, or undef.
 sub signature_key_id ($req) {
-    my $p = _params($req) or return undef;
-    return $p->{keyId};
+    my ($p) = _params($req);
+    return $p ? $p->{keyId} : undef;
 }
 
 sub verify_request ($req, $public_pem) {
-    my $p = _params($req) or return (0, 'missing or malformed signature header');
+    my ($p, $perr) = _params($req);
+    return (0, $perr) unless $p;
 
     for my $need (qw(keyId headers signature)) {
         return (0, "missing $need in signature") unless exists $p->{$need};

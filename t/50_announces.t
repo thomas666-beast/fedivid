@@ -11,8 +11,6 @@ use FediVid::Signature qw(sign_request);
 use Crypt::OpenSSL::RSA;
 use Mojo::JSON qw(encode_json decode_json);
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
 local $ENV{FEDIVID_ALLOW_INSECURE_FETCH} = 1;
 
@@ -95,7 +93,9 @@ my $announced_url = 'https://remote.test/videos/interesting.mp4';
 my $announce_activity_id = 'https://remote.test/activities/announce-1';
 
 {
-    my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
+    my $url = $t->ua->server->url->clone->path('/users/alice/inbox');
+    my $tx  = $t->ua->build_tx(POST => $url);
+
     $tx->req->headers->content_type('application/activity+json');
     $tx->req->body(encode_json({
         '@context' => 'https://www.w3.org/ns/activitystreams',
@@ -120,7 +120,8 @@ my $announce_activity_id = 'https://remote.test/activities/announce-1';
 
 # --- Duplicate inbound is idempotent ---
 {
-    my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
+    my $url = $t->ua->server->url->clone->path('/users/alice/inbox');
+    my $tx  = $t->ua->build_tx(POST => $url);
     $tx->req->headers->content_type('application/activity+json');
     $tx->req->body(encode_json({
         type   => 'Announce',
@@ -140,7 +141,8 @@ my $announce_activity_id = 'https://remote.test/activities/announce-1';
 
 # --- Inbound Undo Announce ---
 {
-    my $tx = $t->ua->build_tx(POST => '/users/alice/inbox');
+    my $url = $t->ua->server->url->clone->path('/users/alice/inbox');
+    my $tx  = $t->ua->build_tx(POST => $url);
     $tx->req->headers->content_type('application/activity+json');
     $tx->req->body(encode_json({
         type   => 'Undo',

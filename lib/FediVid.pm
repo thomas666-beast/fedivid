@@ -1,76 +1,63 @@
 package FediVid;
 use Mojo::Base 'Mojolicious', -signatures;
 use Mojo::Pg;
-use Mojo::JSON qw(decode_json);
-use Scalar::Util qw(refaddr);
 
 sub startup ($self) {
-    # ---- Config ----
-    $self->plugin('JSONConfig' => {
-        file => $self->home->rel_file('config/fedivid.json'),
-    });
+    # ---- Config (environment only; see instances/NAME.env) ----
+    my $env = sub ($name, $default = undef) {
+        my $v = $ENV{$name};
+        return defined $v && length $v ? $v : $default;
+    };
+    my $int = sub ($name, $default) {
+        my $v = $ENV{$name};
+        return defined $v && $v =~ /\A\d+\z/ ? $v + 0 : $default;
+    };
 
-    # Only show detailed error pages while developing.
-    $self->config(show_exceptions => $self->mode eq 'development' ? 1 : 0);
+    my $domain = $env->('FEDIVID_DOMAIN', 'localhost:3000');
+    my $scheme = $env->('FEDIVID_SCHEME', 'http');
 
     my $c = $self->config;
-    $c->{allow_signup}   = ($ENV{FEDIVID_ALLOW_SIGNUP} =~ /\A(?:1|true|yes|on)\z/i ? 1 : 0)
-                                                        if defined $ENV{FEDIVID_ALLOW_SIGNUP};
-    $c->{scheme}         = $ENV{FEDIVID_SCHEME}         if $ENV{FEDIVID_SCHEME};
-    $c->{domain}         = $ENV{FEDIVID_DOMAIN}         if $ENV{FEDIVID_DOMAIN};
-    $c->{base_url}       = $ENV{FEDIVID_BASE_URL}       if $ENV{FEDIVID_BASE_URL};
-    $c->{redis_url}      = $ENV{FEDIVID_REDIS_URL}      if $ENV{FEDIVID_REDIS_URL};
-    $c->{database_url}   = $ENV{FEDIVID_DATABASE_URL}   if $ENV{FEDIVID_DATABASE_URL};
-    $c->{upload_dir}     = $ENV{FEDIVID_UPLOAD_DIR}     if $ENV{FEDIVID_UPLOAD_DIR};
-    $c->{session_secret} = $ENV{FEDIVID_SESSION_SECRET} if $ENV{FEDIVID_SESSION_SECRET};
-    $c->{admin_secret}   = $ENV{FEDIVID_ADMIN_SECRET}   if $ENV{FEDIVID_ADMIN_SECRET};
+    %$c = (
+        %$c,
+        service_name         => 'fedivid',
+        allow_signup         => $env->('FEDIVID_ALLOW_SIGNUP', 0),
+        scheme               => $scheme,
+        domain               => $domain,
+        base_url             => $env->('FEDIVID_BASE_URL', "$scheme://$domain"),
+        redis_url            => $env->('FEDIVID_REDIS_URL'),
+        database_url         => $env->('FEDIVID_DATABASE_URL'),
+        upload_dir           => $env->('FEDIVID_UPLOAD_DIR', 'uploads'),
+        instance_key_dir     => $env->('FEDIVID_INSTANCE_KEY_DIR'),
+        session_secret       => $env->('FEDIVID_SESSION_SECRET'),
+        admin_secret         => $env->('FEDIVID_ADMIN_SECRET'),
+        instance_name        => $env->('FEDIVID_INSTANCE_NAME', 'FediVid'),
+        instance_description => $env->('FEDIVID_INSTANCE_DESCRIPTION', ''),
+        instance_contact     => $env->('FEDIVID_INSTANCE_CONTACT', ''),
+        instance_banner      => $env->('FEDIVID_INSTANCE_BANNER', ''),
+        instance_rules       => $env->('FEDIVID_INSTANCE_RULES', ''),
+        instance_categories  => $env->('FEDIVID_INSTANCE_CATEGORIES', ''),
+        known_instances      => $env->('FEDIVID_KNOWN_INSTANCES', ''),
+        listen               => $env->('FEDIVID_LISTEN', 'http://127.0.0.1:3000'),
+    );
 
-    $c->{instance_name}        = $ENV{FEDIVID_INSTANCE_NAME}        if $ENV{FEDIVID_INSTANCE_NAME};
-    $c->{instance_description} = $ENV{FEDIVID_INSTANCE_DESCRIPTION} if $ENV{FEDIVID_INSTANCE_DESCRIPTION};
-    $c->{listen}               = $ENV{FEDIVID_LISTEN}               if $ENV{FEDIVID_LISTEN};
+    die "FEDIVID_DATABASE_URL is not set\n" unless $c->{database_url};
 
-    $c->{instance_contact} = $ENV{FEDIVID_INSTANCE_CONTACT} if $ENV{FEDIVID_INSTANCE_CONTACT};
-    $c->{instance_banner}  = $ENV{FEDIVID_INSTANCE_BANNER}  if $ENV{FEDIVID_INSTANCE_BANNER};
-    $c->{instance_rules}   = $ENV{FEDIVID_INSTANCE_RULES}   if $ENV{FEDIVID_INSTANCE_RULES};
-
-    # Fail fast instead of running with a guessable session secret.
-    if ($self->mode eq 'production' && !length($c->{session_secret} // '')) {
-        die "session_secret (FEDIVID_SESSION_SECRET) must be set in production\n";
+    if ($self->mode eq 'production') {
+        die "FEDIVID_SESSION_SECRET is required in production\n" unless $c->{session_secret};
+        die "FEDIVID_ADMIN_SECRET is required in production\n"   unless $c->{admin_secret};
     }
+    $self->secrets([$c->{session_secret}]) if $c->{session_secret};
 
-    # Sign Mojolicious session cookies with our secret, not the default one.
-    $self->secrets([$c->{session_secret}]) if length($c->{session_secret} // '');
+    $self->config(show_exceptions => $self->mode eq 'development' ? 1 : 0);
 
+    # ---- Hypnotoad (used by "hypnotoad script/fedivid" in production) ----
     $self->config(hypnotoad => {
-        listen  => [$c->{listen} // 'http://127.0.0.1:3000'],
-        workers => 4,
-        pid_file => $ENV{FEDIVID_PID_FILE} // '/srv/fedivid/hypnotoad.pid',
-        heartbeat_timeout => 30,
-        proxy => 1,
+        listen            => [ split /\s*,\s*/, $c->{listen} ],
+        pid_file          => $env->('FEDIVID_PID_FILE', '/tmp/fedivid-hypnotoad.pid'),
+        workers           => $int->('FEDIVID_WORKERS', 4),
+        heartbeat_timeout => $int->('FEDIVID_HEARTBEAT_TIMEOUT', 30),
+        proxy             => $int->('FEDIVID_PROXY', 1),
     });
-
-    # Derive base_url if not set explicitly
-    $c->{base_url} //= $c->{scheme} . '://' . $c->{domain};
-
-    # Cookies: HTTPS-only when the site is served over HTTPS, and not sent cross-site.
-    $self->sessions->secure(1) if ($c->{base_url} // '') =~ m{\Ahttps://}i;
-    $self->sessions->samesite('Lax');
-
-    # Outbound HTTP: identify ourselves, don't hang on slow servers, cap response size.
-    $self->ua->transactor->name('FediVid/0.1 (+' . $c->{base_url} . ')');
-    $self->ua->connect_timeout(5)->request_timeout(20);
-    $self->ua->max_response_size(5 * 1024 * 1024);
-
-    # ---- Instance actor key ----
-    # Created on first start in config/. The public half is published at /actor;
-    # the private half signs our GET requests so servers that require signed
-    # fetches (Mastodon authorized fetch, GoToSocial) will answer us.
-    require FediVid::InstanceKey;
-    require FediVid::RemoteActor;
-    my ($instance_priv, $instance_pub) =
-        FediVid::InstanceKey::load($self->home->rel_file('config')->to_string);
-    $c->{instance_public_key_pem} = $instance_pub;
-    FediVid::RemoteActor::set_signer("$c->{base_url}/actor#main-key", $instance_priv);
 
     # ---- Upload size limit ----
     $self->max_request_size(500 * 1024 * 1024);   # 500 MiB
@@ -79,6 +66,7 @@ sub startup ($self) {
     my $pg = Mojo::Pg->new($c->{database_url});
     $self->helper(pg => sub { $pg });
 
+    # Production schema is applied by "script/instance create" / the migrate script.
     if ($self->mode eq 'development') {
         $pg->migrations
            ->from_file($self->home->rel_file('migrations.sql'))
@@ -91,9 +79,63 @@ sub startup ($self) {
     # ---- Routes ----
     my $r = $self->routes;
 
-    my $ws = _setup_realtime($pg, $c->{base_url});
-    $r->websocket('/api/ws')->to(cb => $ws);
-    $r->websocket('/api/ws/messages')->to(cb => $ws);
+    $r->websocket('/api/ws/messages')->to(cb => sub ($c) {
+        my $username = eval {
+            require FediVid::Controller::Sessions;
+            FediVid::Controller::Sessions::_current_user($c);
+        };
+        unless ($username) {
+            $c->send({json => { type => 'error', error => 'unauthorized' }});
+            $c->finish;
+            return;
+        }
+
+        my $base = $c->config('base_url');
+        my $me   = "$base/users/$username";
+        my $db   = $c->pg->db;
+
+        my $last_id = $db->query(
+            'SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE recipient_actor = ?',
+            $me
+        )->hash->{n};
+
+        $c->send({json => { type => 'hello', username => $username }});
+
+        my $timer = Mojo::IOLoop->recurring(2 => sub {
+            my $rows = $db->query(
+                'SELECT id, sender_actor, body, created_at
+                   FROM messages
+                  WHERE recipient_actor = ? AND id > ?
+                  ORDER BY id ASC
+                  LIMIT 50',
+                $me, $last_id
+            )->hashes;
+
+            for my $m (@$rows) {
+                $last_id = $m->{id} if $m->{id} > $last_id;
+
+                my $sender = $m->{sender_actor};
+                if ($sender =~ m{\A\Q$base\E/users/([^/]+)\z}) {
+                    $sender = $1;
+                } else {
+                    (my $s = $sender) =~ s{\Ahttps?://}{};
+                    $sender = '@' . $s;
+                }
+
+                $c->send({json => {
+                    type       => 'message',
+                    id         => $m->{id} + 0,
+                    sender     => $sender,
+                    body       => $m->{body},
+                    created_at => $m->{created_at},
+                }});
+            }
+        });
+
+        $c->on(finish => sub {
+            Mojo::IOLoop->remove($timer) if defined $timer;
+        });
+    });
 
     _routes_health($r);
     _routes_federation($r);
@@ -108,7 +150,6 @@ sub startup ($self) {
     _routes_search($r);
     _routes_admin($r);
     _routes_feeds($r);
-    _routes_api_fallback($r);
     _routes_spa($r);
 }
 
@@ -130,15 +171,12 @@ sub _routes_health ($r) {
 }
 
 sub _routes_federation ($r) {
-    # ActivityPub surface: served as JSON, no SPA fallback
+    # ActivityPub surface — served as JSON, no SPA fallback
     $r->get('/.well-known/webfinger')->to('web_finger#show');
 
     $r->get('/users/:username')->to('actor#show');
     $r->get('/users/:username/outbox')->to('actor#outbox');
     $r->post('/users/:username/inbox')->to('actor#inbox');
-
-    $r->get('/users/:username/followers')->to('actor#followers');
-    $r->get('/users/:username/following')->to('actor#following');
 }
 
 sub _routes_sessions ($r) {
@@ -197,7 +235,6 @@ sub _routes_comments ($r) {
 
     $r->get('/api/remote-videos/:id/comments')->to('api_comments#list_remote');
     $r->post('/api/remote-videos/:id/comments')->to('api_comments#create_remote');
-    $r->delete('/api/remote-videos/:id/comments/:comment_id')->to('api_comments#delete_remote');
 }
 
 sub _routes_following ($r) {
@@ -210,7 +247,6 @@ sub _routes_announces ($r) {
     $r->get('/api/users/:username/announces')->to('api_announces#index');
     $r->post('/api/users/:username/announces')->to('api_announces#create');
     $r->delete('/api/users/:username/announces/:id')->to('api_announces#delete');
-    $r->delete('/api/users/:username/announces')->to('api_announces#delete_by_object');
 }
 
 sub _routes_messages ($r) {
@@ -254,13 +290,6 @@ sub _routes_feeds ($r) {
     $r->get('/users/:username/feed.xml')->to('feed#user');
 }
 
-sub _routes_api_fallback ($r) {
-    # Unknown /api/* paths get a JSON 404 instead of the SPA's index.html.
-    $r->any('/api/*rest')->to(cb => sub ($c) {
-        $c->render(json => { error => 'not_found' }, status => 404);
-    });
-}
-
 sub _routes_spa ($r) {
     $r->any('/*whatever' => { whatever => '' } => sub ($c) {
         my $path = $c->param('whatever') // '';
@@ -272,102 +301,13 @@ sub _routes_spa ($r) {
             }
         }
 
-        # Never cache index.html: Vite changes the asset hash on every build
+        # Never cache index.html — Vite changes the asset hash on every build
         $c->res->headers->header('Cache-Control' => 'no-cache, no-store, must-revalidate');
         $c->res->headers->header('Pragma' => 'no-cache');
         $c->res->headers->header('Expires' => '0');
 
         $c->reply->static('index.html');
     });
-}
-
-sub _setup_realtime ($pg, $base) {
-    my %clients;   # username => { addr => controller }, per worker process
-
-    # Origins allowed to open the socket: this site, plus any listed in
-    # FEDIVID_WS_ALLOWED_ORIGINS (comma separated), e.g. a dev server.
-    my %allowed_origin = map { $_ => 1 }
-        $base, grep { length } map { s/^\s+|\s+$//gr } split /,/, ($ENV{FEDIVID_WS_ALLOWED_ORIGINS} // '');
-
-    my $push = sub ($user, $payload) {
-        for my $c (values %{ $clients{$user} // {} }) {
-            $c->send({json => $payload});
-        }
-    };
-
-    my $pubsub = $pg->pubsub;   # one shared LISTEN connection per process
-
-    $pubsub->listen(messages => sub ($ps, $payload) {
-        my $id = eval { decode_json($payload)->{id} } or return;
-        $pg->db->query(
-            'SELECT id, sender_actor, recipient_actor, body, created_at
-               FROM messages WHERE id = ?', $id,
-            sub ($db, $err, $res) {
-                return if $err;
-                my $m = $res->hash or return;
-                return unless $m->{recipient_actor} =~ m{\A\Q$base\E/users/([^/]+)\z};
-                my $to = $1;
-
-                my $sender = $m->{sender_actor};
-                if ($sender =~ m{\A\Q$base\E/users/([^/]+)\z}) { $sender = $1 }
-                else { (my $s = $sender) =~ s{\Ahttps?://}{}; $sender = '@' . $s }
-
-                $push->($to, {
-                    type => 'message', id => $m->{id} + 0, sender => $sender,
-                    body => $m->{body}, created_at => $m->{created_at},
-                });
-            },
-        );
-    });
-
-    $pubsub->listen(video_status => sub ($ps, $payload) {
-        my $d = eval { decode_json($payload) } or return;
-        $push->($d->{username}, {
-            type => 'video.status', video_id => $d->{video_id} + 0,
-            username => $d->{username}, transcode_status => $d->{transcode_status},
-        });
-    });
-
-    $pubsub->listen(notifications => sub ($ps, $payload) {
-        my $d = eval { decode_json($payload) } or return;
-        $push->($d->{username}, { type => 'notification', id => $d->{id} + 0 });
-    });
-
-    return sub ($c) {
-        # Browsers always send Origin on WebSocket handshakes; refuse other sites.
-        my $origin = $c->req->headers->origin;
-        if (defined $origin && length $origin && !$allowed_origin{$origin}) {
-            $c->finish(4403, 'forbidden');
-            return;
-        }
-
-        my $username = eval {
-            require FediVid::Controller::Sessions;
-            FediVid::Controller::Sessions::_current_user($c);
-        };
-        unless ($username) { $c->finish(4401, 'unauthorized'); return }
-
-        # At most 10 open sockets per user per worker.
-        if (keys %{ $clients{$username} // {} } >= 10) {
-            $c->finish(4429, 'too many connections');
-            return;
-        }
-
-        $c->inactivity_timeout(120);
-        my $key = refaddr($c);
-        $clients{$username}{$key} = $c;
-
-        $c->on(json => sub ($c, $data) {
-            $c->send({json => {type => 'pong'}})
-                if ref $data eq 'HASH' && ($data->{type} // '') eq 'ping';
-        });
-        $c->on(finish => sub {
-            delete $clients{$username}{$key};
-            delete $clients{$username} unless %{ $clients{$username} };
-        });
-
-        $c->send({json => {type => 'hello', username => $username}});
-    };
 }
 
 1;

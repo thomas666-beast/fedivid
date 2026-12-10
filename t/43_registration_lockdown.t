@@ -7,8 +7,6 @@ use lib "$FindBin::Bin/lib";
 use TestDB qw(setup_test_db);
 use FediVid;
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
 local $ENV{FEDIVID_ALLOW_SIGNUP} = 0;
 

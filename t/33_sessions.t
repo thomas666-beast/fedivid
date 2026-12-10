@@ -6,25 +6,22 @@ use lib "$FindBin::Bin/../lib";
 use lib "$FindBin::Bin/lib";
 use TestDB qw(setup_test_db);
 use FediVid;
-use FediVid::Signature qw(sign_request);
 use FediVid::Password qw(hash_password check_password);
-use Mojo::JSON qw(encode_json);
 use Mojo::Util qw(b64_encode);
-use Crypt::OpenSSL::RSA;
 
-local $ENV{FEDIVID_DATABASE_URL} =
-    'postgresql://postgres:1234pass@127.0.0.1/fedivid_test';
+
 local $ENV{FEDIVID_RATE_LIMIT_DISABLED} = 1;
+
 
 my $t  = Test::Mojo->new('FediVid');
 my $pg = setup_test_db($t->app);
 
-local $ENV{FEDIVID_ADMIN_SECRET} = 'test-admin-token';
 
 $t->post_ok('/api/users',
     { 'X-Admin-Token' => 'test-admin-token' },
     json => { username => 'alice' }, )
   ->status_is(201);
+
 
 # --- Password hashing primitives ---
 {
@@ -36,49 +33,83 @@ $t->post_ok('/api/users',
     ok !check_password('correct horse battery staple', undef), 'undef hash rejects';
 }
 
-# --- Set password via signed request ---
-my $alice = $pg->db->query(
-    'SELECT private_key_pem FROM users WHERE username = ?', 'alice'
-)->hash;
 
-my $key_id = 'http://localhost:3000/users/alice#main-key';
+# The first password is set directly: changing it through the API needs a session.
+$pg->db->query(
+    'UPDATE users SET password_hash = ? WHERE username = ?',
+    hash_password('hunter2hunter2'), 'alice'
+);
 
-{
-    my $body = encode_json({ new_password => 'hunter2hunter2' });
-    my $tx = $t->ua->build_tx(POST => '/api/users/alice/password');
-    $tx->req->headers->content_type('application/activity+json');
-    $tx->req->body($body);
-    sign_request($tx->req, $key_id, $alice->{private_key_pem});
-    $t->ua->start($tx);
-    is $tx->res->code, 200, 'password set';
-    is $tx->res->json->{ok}, 1, 'ok response';
-}
+
+# --- Changing a password without a session is refused ---
+$t->post_ok('/api/users/alice/password', json => {
+    current_password => 'hunter2hunter2',
+    new_password     => 'brand-new-password',
+})->status_is(401)->json_is('/error', 'unauthorized');
+
 
 # --- Login with wrong password ---
 $t->post_ok('/api/sessions', json => {
     username => 'alice', password => 'wrong'
 })->status_is(401)->json_is('/error', 'invalid_credentials');
 
+
 # --- Login with unknown user ---
 $t->post_ok('/api/sessions', json => {
     username => 'nobody', password => 'whatever'
 })->status_is(401);
+
 
 # --- Login with correct password ---
 $t->post_ok('/api/sessions', json => {
     username => 'alice', password => 'hunter2hunter2'
 })->status_is(200)->json_is('/username', 'alice');
 
+
 my $cookie = $t->tx->res->cookie('fedivid_session');
 ok $cookie, 'session cookie set';
 
-diag "COOKIE VALUE: " . $cookie->value;
-diag "JAR: " . join(",", map { $_->name . "=" . ($_->value // "undef") } @{ $t->ua->cookie_jar->all });
 
 # --- me endpoint with cookie ---
 $t->get_ok('/api/sessions/me')
   ->status_is(200)
   ->json_is('/username', 'alice');
+
+
+# --- Change password through the session ---
+$t->post_ok('/api/users/alice/password', json => {
+    current_password => 'wrong',
+    new_password     => 'brand-new-password',
+})->status_is(403)->json_is('/error', 'wrong_password');
+
+
+$t->post_ok('/api/users/alice/password', json => {
+    new_password => 'brand-new-password',
+})->status_is(400)->json_is('/error', 'missing_fields');
+
+
+$t->post_ok('/api/users/alice/password', json => {
+    current_password => 'hunter2hunter2',
+    new_password     => 'short',
+})->status_is(400)->json_is('/error', 'weak_password');
+
+
+$t->post_ok('/api/users/alice/password', json => {
+    current_password => 'hunter2hunter2',
+    new_password     => 'brand-new-password',
+})->status_is(200)->json_is('/ok', 1);
+
+
+# The session that made the change stays signed in
+$t->get_ok('/api/sessions/me')->status_is(200)->json_is('/username', 'alice');
+
+
+# Old password no longer works, new one does
+$t->ua->cookie_jar->empty;
+$t->post_ok('/api/sessions', json => {
+    username => 'alice', password => 'hunter2hunter2'
+})->status_is(401);
+
 
 # --- Tampered cookie rejected ---
 {
@@ -88,11 +119,13 @@ $t->get_ok('/api/sessions/me')
       ->status_is(401);
 }
 
-# --- Restore good session cookie ---
+
+# --- Log in with the new password ---
 $t->ua->cookie_jar->empty;
 $t->post_ok('/api/sessions', json => {
-    username => 'alice', password => 'hunter2hunter2'
+    username => 'alice', password => 'brand-new-password'
 })->status_is(200);
+
 
 # --- Session cookie can drive upload (no signature needed) ---
 my $sample = '/tmp/fedivid-session-test.mp4';
@@ -106,17 +139,19 @@ my $bytes = do {
     local $/; <$fh>;
 };
 
-{
-    $t->post_ok('/users/alice/videos', json => {
-        title        => 'Session upload',
-        content_type => 'video/mp4',
-        data         => b64_encode($bytes, ''),
-    })->status_is(201);
-}
+
+$t->post_ok('/users/alice/videos', json => {
+    title        => 'Session upload',
+    content_type => 'video/mp4',
+    data         => b64_encode($bytes, ''),
+})->status_is(201);
+
 
 # --- Logout clears cookie ---
 $t->delete_ok('/api/sessions')->status_is(200);
 
+
 $t->get_ok('/api/sessions/me')->status_is(401);
+
 
 done_testing();
