@@ -2,7 +2,7 @@
 
 FediVid is a self-hosted, federated video platform. Every installation is an independent **instance** with its own users, videos and database. Instances (and other ActivityPub servers such as Mastodon) talk to each other over the ActivityPub protocol, so people on one server can follow, like, comment on, boost and message people on another.
 
-It is written in **Perl** ([Mojolicious](https://mojolicious.org)) with **PostgreSQL** for data and queues, **ffmpeg** for video processing, and a **Vue** single-page frontend.
+It is written in **Perl** ([Mojolicious](https://mojolicious.org)) with **PostgreSQL** for data and queues, **ffmpeg** for video processing, and a **Vue** single-page frontend with two selectable themes (`standard` and `geek`). It can run directly with systemd or fully in Docker Compose.
 
 This document is the full reference. If you only want to get running, read [Quick start](#2-quick-start-development) and [Production deployment](#8-production-deployment).
 
@@ -23,7 +23,7 @@ This document is the full reference. If you only want to get running, read [Quic
 11. [Federation in depth](#11-federation-in-depth)
 12. [Security model](#12-security-model)
 13. [Realtime (WebSocket)](#13-realtime-websocket)
-14. [Frontend notes](#14-frontend-notes)
+14. [Frontend and themes](#14-frontend-and-themes)
 15. [Testing](#15-testing)
 16. [Operations and maintenance](#16-operations-and-maintenance)
 17. [Troubleshooting](#17-troubleshooting)
@@ -40,7 +40,7 @@ This document is the full reference. If you only want to get running, read [Quic
                            +----------+-----------+
                                       | HTTP + WebSocket
                            +----------v-----------+      signed HTTP (ActivityPub)
-                           |  hypnotoad (4 procs) | <------------------------------> other servers
+                           |  hypnotoad (N procs) | <------------------------------> other servers
                            |  Mojolicious app     |
                            +----+------------+----+
                                 |            |
@@ -62,7 +62,7 @@ Key ideas:
 - **PostgreSQL is also the queue.** Workers claim rows with `SELECT ... FOR UPDATE SKIP LOCKED`, so several workers can run safely. There is no Redis or message broker to operate.
 - **Realtime without polling.** Triggers and the app use PostgreSQL `LISTEN/NOTIFY`; the web processes push events to open WebSockets.
 - **Federation is HTTP plus signatures.** Everything sent to another server is signed with the sender's RSA key. Everything received is verified against the sender's published public key.
-- **Instances are isolated by an env file.** One file in `instances/NAME.env` fully describes an instance (domain, database, upload folder, secrets). You can run many instances on one machine, which is also how federation is tested locally.
+- **Instances are isolated by an env file.** One file in `instances/NAME.env` fully describes an instance (domain, database, upload folder, secrets, server settings). There is no other configuration file. You can run many instances on one machine, which is also how federation is tested locally.
 
 ---
 
@@ -108,6 +108,21 @@ perl script/instance create local --user james \
 
 or set `FEDIVID_PG_ADMIN_URL` once in your shell.
 
+To build the frontend with the geek theme instead of the standard one, see [section 14](#14-frontend-and-themes).
+
+### Quick start with Docker
+
+If you prefer containers, one command writes a complete Compose setup: PostgreSQL, web, workers and the frontend built with your chosen theme.
+
+```bash
+perl script/instance docker local --theme geek
+cd instances/local.docker
+docker compose up -d --build
+docker compose run --rm web perl script/instance user local james
+```
+
+Open `http://localhost:3000`. Details are in [8.8 Docker deployment](#88-docker-deployment).
+
 ### Try federation locally
 
 Create a second instance; it gets the next free port automatically:
@@ -133,13 +148,13 @@ perl script/instance seed local --users 500
 fedivid/
 ├── cpanfile / cpanfile.snapshot     Perl dependencies (carton)
 ├── migrations.sql                   database schema, one numbered block per change
-├── config/
-│   └── fedivid.json                 base configuration (env variables override it)
 ├── instances/                       one NAME.env per instance (contains secrets, not in git)
 │   ├── NAME.env
 │   ├── NAME.keys/                   dev: instance actor key pair
+│   ├── NAME.data/                   dev: runtime data
+│   ├── NAME.docker/                 docker: compose file, Dockerfile, env files (folder mode 700)
 │   └── NAME.deploy/                 prod: generated systemd units and nginx config
-├── lib/FediVid.pm                   application startup, config, routes, WebSocket hub
+├── lib/FediVid.pm                   application startup, environment config, routes, WebSocket hub
 ├── lib/FediVid/
 │   ├── Controller/                  one file per area (see section 10)
 │   ├── ActivityHandler.pm           what to do with each incoming ActivityPub activity
@@ -161,10 +176,17 @@ fedivid/
 │   ├── workers                      supervisor for the three workers
 │   ├── transcode_worker.pl  delivery_worker.pl  poster_worker.pl
 │   ├── migrate                      apply migrations to one instance
-│   ├── cleanup                      delete old rows and orphaned files
+│   ├── cleanup                      delete old rows and orphaned files (dry run unless --apply)
 │   └── seed.pl                      generate test data
 ├── frontend/                        Vue app; `npm run build` writes frontend/dist
-├── t/                               tests (Test::Mojo)
+│   ├── theme.config.json            build-time theme choice: "standard" or "geek"
+│   ├── vite.config.js               dev server, proxy, theme selection
+│   └── src/
+│       ├── style.css                design tokens, base styles, components
+│       └── themes/
+│           ├── standard.css         no overrides
+│           └── geek.css             terminal theme
+├── t/                               tests (Test::Mojo); t/lib/TestDB.pm sets test defaults
 └── uploads/                         (dev) user files, one folder per instance
 ```
 
@@ -178,11 +200,16 @@ An instance is a running copy of FediVid with its own domain, database and uploa
 
 ### 4.2 Where configuration comes from
 
-1. `config/fedivid.json` is loaded first (it must exist).
-2. Environment variables override individual keys (table below).
-3. If `base_url` is still unset it becomes `scheme://domain`.
+Configuration comes **only from environment variables**. There is no JSON or other config file.
 
-The scripts read `instances/NAME.env` and put its values in the environment before starting anything, so the env file wins over a value already set in your shell.
+1. The scripts read `instances/NAME.env` and put its values in the environment before starting anything, so the env file wins over a value already set in your shell.
+2. `lib/FediVid.pm` reads the variables and applies defaults for the ones that are optional.
+3. If `FEDIVID_BASE_URL` is unset it becomes `SCHEME://DOMAIN`.
+
+The app stops at startup with a clear message when a required value is missing:
+
+- Always: `FEDIVID_DATABASE_URL`.
+- In production: also `FEDIVID_SESSION_SECRET` and `FEDIVID_ADMIN_SECRET`.
 
 The env file format is one `KEY=value` per line. Values may be wrapped in double quotes (use `\"`, `\\`, `\$`, `` \` `` for those characters) or single quotes. Lines starting with `#` are comments. Inline comments after a value are **not** supported.
 
@@ -200,14 +227,14 @@ The env file format is one `KEY=value` per line. Values may be wrapped in double
 | `FEDIVID_SCHEME` | `http` (dev) or `https` (production). |
 | `FEDIVID_DOMAIN` | Public host, with a port if it is not the default (`localhost:3000`). This is part of every actor ID, so **it must never change** after other servers know you. |
 | `FEDIVID_BASE_URL` | Full origin, normally `SCHEME://DOMAIN`. Used in every link and ID. |
-| `FEDIVID_LISTEN` | Local address the app binds to, e.g. `http://127.0.0.1:3000`. |
-| `FEDIVID_DATABASE_URL` | PostgreSQL connection string. |
+| `FEDIVID_LISTEN` | Local address the app binds to, e.g. `http://127.0.0.1:3000`. Several addresses may be given, separated by commas (hypnotoad). |
+| `FEDIVID_DATABASE_URL` | PostgreSQL connection string. **Required.** |
 | `FEDIVID_UPLOAD_DIR` | Folder for originals, HLS output, avatars, remote posters. |
 | `FEDIVID_INSTANCE_KEY_DIR` | Folder holding the instance actor key pair. Created if missing. |
-| `FEDIVID_SESSION_SECRET` | Secret that signs session cookies. **Required in production**; the app refuses to start without it. |
-| `FEDIVID_ADMIN_SECRET` | Token for admin actions (sent as `X-Admin-Token`). |
+| `FEDIVID_SESSION_SECRET` | Secret that signs session cookies. **Required in production.** |
+| `FEDIVID_ADMIN_SECRET` | Token for admin actions (sent as `X-Admin-Token`). **Required in production.** |
 | `FEDIVID_ALLOW_SIGNUP` | `1` open signup, `0` invite-only. |
-| `FEDIVID_PID_FILE` | hypnotoad PID file (default `/srv/fedivid/hypnotoad.pid`). |
+| `FEDIVID_KNOWN_INSTANCES` | Comma-separated list of peer instances (for example `localhost:3001,localhost:3002` in local development). |
 | `FEDIVID_ALLOW_INSECURE_FETCH` | `1` allows `http://` and private addresses for outbound fetches. **Development only.** |
 | `FEDIVID_RATE_LIMIT_DISABLED` | `1` turns off rate limits. Tests and development only. |
 | `FEDIVID_DISABLE_DELIVERY` | `1` makes the transcode worker skip queuing deliveries. |
@@ -216,18 +243,34 @@ The env file format is one `KEY=value` per line. Values may be wrapped in double
 | `FEDIVID_INSTANCES_DIR` | Where scripts look for `NAME.env` (default `instances/`). |
 | `FEDIVID_PG_ADMIN_URL` | Superuser connection used only by `instance create`. |
 
+**hypnotoad settings** (used in production; `instance create --env prod` writes them for you):
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `FEDIVID_PID_FILE` | hypnotoad PID file. Must be unique per instance. | `/tmp/fedivid-hypnotoad.pid` (prod instances get `/srv/fedivid/NAME/hypnotoad.pid`) |
+| `FEDIVID_WORKERS` | Number of web worker processes. | `4` |
+| `FEDIVID_HEARTBEAT_TIMEOUT` | Seconds before an unresponsive web worker is restarted. | `30` |
+| `FEDIVID_PROXY` | `1` trusts `X-Forwarded-*` headers from the reverse proxy. | `1` |
+
+Development instances do not get these variables; morbo is used instead.
+
 ### 4.4 Development and production side by side
 
 | | Development | Production |
 |---|---|---|
 | Scheme and domain | `http`, `localhost:PORT` | `https`, your domain |
-| Web server | morbo (reloads when code changes) | hypnotoad (4 worker processes) |
+| Web server | morbo (reloads when code changes) | hypnotoad (`FEDIVID_WORKERS` processes) |
 | Migrations | automatic at start | manual: `perl script/migrate NAME` |
+| Error pages | detailed | generic |
 | Insecure fetch | allowed | **off** |
 | Database role | `fedivid` / `fedivid` | `fedivid_NAME` with a random password |
 | Uploads | `uploads/NAME` | `/srv/fedivid/NAME/uploads` |
+| hypnotoad variables | not written | `FEDIVID_PID_FILE`, `FEDIVID_WORKERS`, `FEDIVID_HEARTBEAT_TIMEOUT`, `FEDIVID_PROXY` |
 | Open signup | on | off |
 | Secrets | random | random, never reused |
+
+
+In Docker, the env file uses container paths (`/data/uploads`, `/data/keys`), database host `db`, the listen address `http://0.0.0.0:3000` and, for production, the PID file `/tmp/hypnotoad.pid`; the published host port is set in `docker-compose.yml`.
 
 ---
 
@@ -240,10 +283,12 @@ All commands run from the project root. Add `--help` to any of them.
 | Command | What it does |
 |---|---|
 | `create NAME [options]` | Writes `instances/NAME.env` (mode 600), creates the Postgres role and database, creates folders, applies migrations, optionally creates a user and seed data, and for production writes deploy files. |
-| `run NAME` | Dev: starts morbo watching `lib`, `script`, `config` and `migrations.sql` only (uploads never trigger a restart). Production: starts hypnotoad in the foreground. |
+| `run NAME` | Dev: starts morbo watching `lib`, `script` and `migrations.sql` only (uploads never trigger a restart). Production: starts hypnotoad in the foreground. |
 | `stop NAME` | Stops a production hypnotoad. |
 | `reload NAME` | Zero-downtime restart of a production hypnotoad (new code, old requests finish first). |
 | `seed NAME [args]` | Runs `seed.pl` against that instance. Refuses production instances. |
+| `user NAME USERNAME [--password P]` | Creates a user in an existing instance (a password is generated and shown once if you give none). Also works inside Docker. |
+| `docker NAME [options]` | Writes `instances/NAME.docker/` with `docker-compose.yml`, `Dockerfile`, `Dockerfile.dockerignore`, `NAME.env` and `db.env`. Starts nothing unless you pass `--up`. See [8.8](#88-docker-deployment). |
 | `list` | Table of all instances with mode, URL, port, database. |
 
 Important `create` options:
@@ -253,6 +298,8 @@ Important `create` options:
 | `--env dev\|prod` | Default `dev`. |
 | `--domain HOST` | Required for `prod`. |
 | `--port N` | Default: next free port from 3000 (read from the other env files). |
+| `--workers N` | Production only: number of hypnotoad web processes (default 4). |
+| `--signup 0\|1` | Open signup (dev 1, prod 0). |
 | `--user NAME` / `--password P` | Create a first user; a password is generated if not given and shown once. |
 | `--seed N` | Dev only: also create N test users. |
 | `--run` | Start the web server when finished. |
@@ -263,6 +310,20 @@ Important `create` options:
 | `--dry-run` | Show the env file (secrets masked) and the plan; write nothing. |
 
 If database creation fails, the command prints the exact SQL to run as a Postgres superuser; run it, then repeat the command with `--no-db --force`.
+
+Options for `docker`:
+
+| Option | Meaning |
+|---|---|
+| `--env dev\|prod` | Default `dev`. `prod` needs `--domain`. |
+| `--theme NAME` | Frontend theme baked into the image. Default: `frontend/theme.config.json`, then `standard`. Unknown names are rejected. |
+| `--port N` | **Host** port (default: next free one; the container always listens on 3000). |
+| `--bind IP` | Host address to publish on (default `127.0.0.1`; use `0.0.0.0` to expose directly). |
+| `--workers N`, `--signup 0\|1`, `--title`, `--description`, `--contact`, `--rules`, `--categories`, `--banner`, `--admin-secret` | Same as for `create`. |
+| `--db-name`, `--db-user`, `--db-pass` | Database naming; the password is random unless given. |
+| `--up` | Run `docker compose up -d --build` when done. |
+| `--force` | Replace an existing setup with **new secrets**. See the warnings in 8.8. |
+| `--dry-run` | Show the plan and the masked env file; write nothing. |
 
 ### 5.2 `perl script/workers NAME`
 
@@ -277,9 +338,17 @@ Runs the transcode, delivery and poster workers and keeps them running. See [sec
 
 Applies pending migrations from `migrations.sql`. `--status` shows the current and latest version and changes nothing. Without a name it uses the current environment.
 
-### 5.4 `perl script/cleanup [NAME] [--apply]`
+### 5.4 `perl script/cleanup [NAME] [options]`
 
-Dry run by default. See [Operations](#16-operations-and-maintenance).
+**Dry run by default**: it only reports what it would delete. Options:
+
+| Option | Meaning |
+|---|---|
+| `--apply` | Really delete. There is no `--dry-run` flag; leaving out `--apply` is the dry run. |
+| `--min-age-hours N` | Only touch files and folders older than N hours (default 24). |
+| `--max-delete N` | Refuse to delete more than N files or folders (default 1000). |
+
+See [Operations](#16-operations-and-maintenance).
 
 ### 5.5 `perl script/seed.pl`
 
@@ -299,7 +368,7 @@ The app entry point. Normally started by `instance run`. Directly: `perl script/
 - **Automatic restart.** A worker that exits is restarted after 2 seconds; if it keeps dying within a minute the wait doubles up to 60 seconds. A worker that ran a minute or more starts again at 2 seconds.
 - **Clean shutdown.** Ctrl+C or SIGTERM stops every worker and its children (for example ffmpeg) by signalling each worker's whole process group; anything still alive after 15 seconds is killed.
 
-All workers write a heartbeat row (table `worker_heartbeats`) so the admin page can show whether they are alive.
+All workers write a heartbeat row (table `worker_heartbeats`) so the admin page can show whether they are alive. In production the generated systemd unit `fedivid-NAME-workers` runs this supervisor.
 
 ### 6.1 Transcode worker (`transcode_worker.pl`)
 
@@ -356,7 +425,7 @@ sudo adduser --system --group --home /srv/fedivid fedivid
 sudo apt install postgresql nginx ffmpeg build-essential libssl-dev   # package names vary by distribution
 ```
 
-Get the code to a place the `fedivid` user can read, for example `/opt/fedivid`, run `carton install --deployment` there, and build the frontend (`npm ci && npm run build` inside `frontend/`).
+Get the code to a place the `fedivid` user can read, for example `/opt/fedivid`, run `carton install --deployment` there, and build the frontend (`npm ci && npm run build` inside `frontend/`; choose the theme as described in [section 14](#14-frontend-and-themes)).
 
 Point your DNS name at the server and open ports 80 and 443.
 
@@ -369,10 +438,11 @@ sudo -u fedivid perl script/instance create video --env prod \
     --domain video.example.org \
     --contact you@example.org \
     --user james \
+    --workers 4 \
     --pg-admin-url postgresql://postgres:SECRET@localhost:5432/postgres
 ```
 
-This writes `instances/video.env` and `instances/video.deploy/` (two systemd units and an nginx file) and prints the next commands. Choose the domain carefully: it becomes part of every user ID on the network.
+This writes `instances/video.env` (including the hypnotoad variables) and `instances/video.deploy/` (two systemd units and an nginx file) and prints the next commands. Choose the domain carefully: it becomes part of every user ID on the network.
 
 ### 8.3 Services and nginx
 
@@ -386,7 +456,7 @@ sudo cp instances/video.deploy/nginx-video.conf /etc/nginx/conf.d/
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-The nginx file provides: HTTP to HTTPS redirect, TLS, `client_max_body_size 500m`, request streaming for uploads, WebSocket upgrade, and `X-Forwarded-Proto` (the app trusts it because hypnotoad runs with `proxy => 1`).
+The nginx file provides: HTTP to HTTPS redirect, TLS, `client_max_body_size 500m`, request streaming for uploads, WebSocket upgrade, and `X-Forwarded-Proto` (the app trusts it because `FEDIVID_PROXY=1`).
 
 ### 8.4 Check it
 
@@ -403,7 +473,7 @@ All three must answer with JSON. Then search for your user from a Mastodon accou
 ```bash
 git pull
 carton install --deployment
-(cd frontend && npm ci && npm run build)
+(cd frontend && npm ci && npm run build)                # FV_THEME=geek npm run build for the geek theme
 sudo -u fedivid perl script/migrate video --status      # what is pending?
 # take a database backup, then:
 sudo -u fedivid perl script/migrate video
@@ -423,12 +493,64 @@ Test a restore at least once.
 
 ### 8.7 Production checklist
 
-- `MOJO_MODE=production`, HTTPS, a real `FEDIVID_SESSION_SECRET` and `FEDIVID_ADMIN_SECRET`.
+- `MOJO_MODE=production`, HTTPS, a real `FEDIVID_SESSION_SECRET` and `FEDIVID_ADMIN_SECRET` (the app refuses to start without them).
+- Each instance has its own `FEDIVID_LISTEN` port and its own `FEDIVID_PID_FILE`.
 - `FEDIVID_ALLOW_INSECURE_FETCH` and `FEDIVID_RATE_LIMIT_DISABLED` are **not** set.
 - `instances/*.env` mode 600, readable only by the service user, not in git.
 - PostgreSQL listens only on localhost (or a private network).
 - Disk space monitored: videos and HLS output grow quickly.
 - `cleanup` scheduled (see section 16).
+
+### 8.8 Docker deployment
+
+`perl script/instance docker NAME` generates everything needed to run one instance in containers, including its own PostgreSQL. It works for `--env dev` and `--env prod`.
+
+```bash
+perl script/instance docker video --env prod --domain video.example.org --theme geek
+cd instances/video.docker
+docker compose up -d --build
+docker compose run --rm web perl script/instance user video james
+docker compose logs -f
+```
+
+**What is generated** in `instances/NAME.docker/` (the folder is mode 700 because it holds secrets):
+
+| File | Purpose |
+|---|---|
+| `docker-compose.yml` | Services `db`, `migrate`, `web`, `workers`; volumes `db` and `data`. |
+| `Dockerfile` | Multi-stage build: Node builds the frontend with `FV_THEME`, then a Perl image with ffmpeg and carton holds the app. One image serves web, workers and migrations. |
+| `Dockerfile.dockerignore` | Keeps `.git`, `instances`, `local`, `uploads`, `node_modules` and `t` out of the image. |
+| `NAME.env` | The normal instance env file with container values: database host `db`, uploads in `/data/uploads`, keys in `/data/keys`, listening on `0.0.0.0:3000`. |
+| `db.env` | Postgres user, password and database name. The postgres image creates the role and database itself, so `--pg-admin-url` is not needed. |
+
+**How it starts:**
+
+1. `db` becomes healthy (`pg_isready`).
+2. `migrate` runs `perl script/migrate NAME` once and exits.
+3. `web` (`perl script/instance run NAME`) and `workers` (`perl script/workers NAME`) start after `migrate` succeeded. `web` has a `/health` check.
+
+The web service publishes `BIND:PORT:3000` (default `127.0.0.1`), so in production put nginx or Caddy with TLS in front and proxy to that port, as in section 8.3. Uploads, HLS output and the instance keys live in the `data` volume; the database lives in the `db` volume.
+
+**Theme.** The theme is a build argument (`FV_THEME` in `docker-compose.yml`), so it is fixed in the image. To change it, edit that value and run `docker compose up -d --build`.
+
+**Day-to-day commands** (run in `instances/NAME.docker/`):
+
+| Task | Command |
+|---|---|
+| Update the app | `git pull`, then `docker compose up -d --build` (`migrate` runs again first) |
+| Zero-downtime web restart | `docker compose exec web perl script/instance reload NAME` (production) |
+| Create a user | `docker compose run --rm web perl script/instance user NAME USERNAME` |
+| Run cleanup | `docker compose run --rm web perl script/cleanup NAME --apply` |
+| Database backup | `docker compose exec db pg_dump -U DBUSER -Fc DBNAME > backup.dump` |
+| Stop, keep data | `docker compose down` |
+| Stop and **delete all data** | `docker compose down -v` |
+
+**Warnings.**
+
+- Do not rerun `perl script/instance docker NAME --force` against a running setup. It creates new secrets and a new database password, which will not match the existing `db` volume. Run `docker compose down -v` first (this deletes the data), or edit the compose file by hand.
+- `NAME.env` is readable by every user inside its folder (mode 0644) so the container user can read it; the folder itself is mode 700. Do not loosen the folder permissions or commit the folder.
+- Back up the `data` volume as well as the database; losing it loses the uploads and the instance key.
+- The base images (`node`, `perl`, `postgres`) are pinned in the generated Dockerfile and compose file; change the tags there if you need other versions.
 
 ---
 
@@ -472,7 +594,7 @@ All API routes live under `/api`. Unknown `/api/*` paths return JSON `404` (neve
 
 | Method and path | Purpose |
 |---|---|
-| `GET /health` | Liveness: status, mode, domain. |
+| `GET /health` | Liveness: status, service name (`fedivid`), mode, domain. |
 | `GET /api/instance` | Basic instance info. |
 | `GET /api/instance/about` | Name, description, contact, rules, user and video counts (disabled users excluded), signup flag, six featured videos. |
 
@@ -483,7 +605,7 @@ All API routes live under `/api`. Unknown `/api/*` paths return JSON `404` (neve
 | `POST /api/sessions` | Log in. |
 | `GET /api/sessions/me` | The logged-in user. |
 | `DELETE /api/sessions` | Log out. |
-| `POST /api/users` | Create a user (admin token header, or open signup when enabled). |
+| `POST /api/users` | Create a user (admin token header, or open signup when enabled). Without a valid token and with signup closed the answer is `403`. |
 | `POST /api/users/:username/password` | Change password. JSON `current_password`, `new_password`. Only the account owner. Rate limited. On success all other sessions are revoked and a fresh one is issued. |
 | `DELETE /api/users/:username` | Delete the account. |
 | `GET /api/users/:username/profile` | Public profile. |
@@ -618,6 +740,7 @@ The signed text is the listed headers, one per line (`(request-target): post /us
 | `Like` of a local video | A `likes` row and a notification. |
 | `Create` of a note replying to a video | A `comments` row (remote), with the video actor recorded so counts include remote comments. |
 | `Create` of a video from someone we follow | A `remote_videos` row (the poster worker fetches its thumbnail). |
+| `Update` of a remote video | Title and description of the stored `remote_videos` row are replaced (only when the sender owns it). |
 | `Announce` | An `announces` row and a notification. |
 | Direct message | A `messages` row with `is_remote`. |
 | `Delete` | Removes the matching object, only when the sender is its author. |
@@ -639,7 +762,7 @@ Every fetch to a URL that a remote party controls (actors, WebFinger, posters) g
 | Area | What is done |
 |---|---|
 | Passwords | bcrypt, cost 12. Characters above U+00FF are UTF-8 encoded before hashing so emoji and CJK passwords work; plain Latin-1 passwords hash exactly as before. Unknown usernames get a dummy hash check so timing does not reveal which accounts exist. |
-| Sessions | Signed cookie sessions. `Secure` on HTTPS, `SameSite=Lax`. A per-user session counter lets the server revoke every older session (used by password change). The app refuses to start in production without `FEDIVID_SESSION_SECRET`. |
+| Sessions | Signed cookie sessions, signed with `FEDIVID_SESSION_SECRET`. `Secure` on HTTPS, `SameSite=Lax`. A per-user session counter lets the server revoke every older session (used by password change). The app refuses to start in production without the session and admin secrets. |
 | Admin | One secret token (`X-Admin-Token`), set per instance. |
 | Rate limiting | Database counters per key (login, password change, inbox per IP). |
 | Federation input | Signature, digest, date window, actor ownership, response size and URL checks before anything is stored. |
@@ -648,6 +771,7 @@ Every fetch to a URL that a remote party controls (actors, WebFinger, posters) g
 | Uploads | 500 MiB request limit; files are validated by `ffprobe` before transcoding; HLS paths are read through a fixed route (no directory listing). |
 | Files and keys | `instances/*.env` and private keys are mode 600/700. The users' private keys are in the database: protect and back up the database accordingly. |
 | Disabled users | Excluded from timelines, counts, WebFinger and the public lists. |
+| Error pages | Detailed exception pages only in development. |
 
 What this does **not** do: it is not a content-moderation system (no reports queue, no domain blocks), and there is no built-in email.
 
@@ -669,14 +793,68 @@ The client may send `{"type":"ping"}`, which is answered with `{"type":"pong"}`.
 
 ---
 
-## 14. Frontend notes
+## 14. Frontend and themes
 
-- Vue 3 single-page app in `frontend/`; `npm run build` produces `frontend/dist`, which the Perl app serves.
+### 14.1 Overview
+
+- Vue 3 single-page app in `frontend/`, styled with Tailwind CSS v4; `npm run build` produces `frontend/dist`, which the Perl app serves.
 - Large numbers are formatted by `src/utils/format.js`: `fmtCount` for likes and boosts (K/M), `fmtBadge` for unread badges (shows `99+` above 99).
 - The video card (`VideoPreviewCard.vue`) keeps like state from the server's `liked` flag, updates counts optimistically and rolls back if the request fails. It looks up the session only when the user acts.
 - Avatars fall back to initials when `has_avatar` is false.
 - The poster image falls back to a play icon if it fails to load.
 - Remote users appear as `@user@host` and link to `/remote/user@host`; local users link to `/users/name`.
+- The top bar (`App.vue`) refreshes the session only when it can have changed (no session yet, or after leaving the login page); expiry is also detected through the realtime `unauthorized` event. The user menu closes on navigation, on outside click and on Escape, and the bottom navigation on mobile is also shown to signed-out visitors.
+
+### 14.2 Design tokens and light/dark mode
+
+`src/style.css` defines every color once as a CSS variable (`--fv-page`, `--fv-surface`, `--fv-elevated`, `--fv-hover`, `--fv-line`, `--fv-ink`, `--fv-brand`, ...). Dark values are the default; `html:not(.dark)` swaps them for light mode, so components should use the variables (or the matching Tailwind utilities such as `bg-surface`, `text-ink`, `border-line`) instead of hardcoded colors. The dark/light toggle in the top bar works in every theme.
+
+Helper classes available to all pages: `.btn`, `.btn-primary`, `.btn-ghost`, `.btn-danger`, `.btn-sm`, `.card`, `.card-lift`, `.badge` (+ `-success`, `-warning`, `-danger`, `-accent`), `.empty`, `.loading`, `.skeleton`, `.muted`, `.mono`, `.error`, `.stack`, `.row`, `.row-between`, `.sr-only`.
+
+### 14.3 Choosing a theme at build time
+
+Two themes exist:
+
+| Theme | Look |
+|---|---|
+| `standard` | The default violet design. |
+| `geek` | Terminal style: monospace font, phosphor green on near-black (dark) or paper and dark green ink (light), sharp corners, `~/name_` blinking cursor in the brand, markdown-style headings, `[tag]` badges, optional scanlines. |
+
+The theme is chosen when the frontend is built; only the chosen theme's CSS ends up in `frontend/dist`. Order of precedence:
+
+1. The `FV_THEME` environment variable (shell or `frontend/.env.local`).
+2. `frontend/theme.config.json`.
+3. `standard`.
+
+```json
+{
+  "theme": "geek"
+}
+```
+
+```bash
+cd frontend
+npm run build                    # uses theme.config.json
+FV_THEME=geek npm run build      # one-off override
+FV_THEME=geek npm run dev        # preview with hot reload (restart after changing the setting)
+```
+
+An unknown theme name stops the build with an error that lists the valid names. In Docker the theme is passed with `instance docker NAME --theme NAME` and baked into the image (see 8.8). The built page carries `<html data-theme="...">`, so CSS and scripts can react to the theme.
+
+`src/main.js` loads the theme after the base styles:
+
+```js
+import './style.css'
+import '@theme'
+```
+
+`@theme` is an alias set in `vite.config.js` that points to `src/themes/<theme>.css`.
+
+**Adding a theme:** create `src/themes/<name>.css` (override the `--fv-*` variables for dark and light, then add details) and add the name to the `THEMES` list in `vite.config.js`. A build contains one theme, so all instances that share one `frontend/dist` share its theme.
+
+### 14.4 Development server
+
+`npm run dev` serves the app on port 5173 and proxies `/api` (with WebSocket), `/users` and `/.well-known` to `VITE_BACKEND_URL` (default `http://localhost:3000`). Add `http://localhost:5173` to `FEDIVID_WS_ALLOWED_ORIGINS` in the instance env file so the WebSocket is accepted.
 
 ---
 
@@ -684,11 +862,14 @@ The client may send `{"type":"ping"}`, which is answered with `{"type":"pong"}`.
 
 ```bash
 FEDIVID_DATABASE_URL=postgresql://fedivid:fedivid@localhost:5432/fedivid_test \
-    prove -lr t/
+    carton exec -- prove -lr t/
 ```
 
+(`carton exec` is optional when `local/` is in place; `prove -lr t/` alone also works with the URL set.) Run one file with `prove -lr t/12_keys.t`.
+
 - Use a **separate test database**; the helper `t/lib/TestDB.pm` (`setup_test_db`) prepares it.
-- Tests use `Test::Mojo`. Set `FEDIVID_RATE_LIMIT_DISABLED=1` and `FEDIVID_ADMIN_SECRET` inside a test where needed.
+- Because the app is configured from the environment only, `t/lib/TestDB.pm` sets test defaults at load time (`MOJO_MODE`, `FEDIVID_ADMIN_SECRET=test-admin-token`, `FEDIVID_SESSION_SECRET`, `FEDIVID_SCHEME`, `FEDIVID_DOMAIN`, `FEDIVID_BASE_URL=http://localhost:3000`, `FEDIVID_ALLOW_SIGNUP`, `FEDIVID_KNOWN_INSTANCES`) using `//=`, so a value you set yourself still wins. Every test must `use TestDB`; a test that boots the app without it will get `403` from admin routes.
+- Tests use `Test::Mojo`. Set `FEDIVID_RATE_LIMIT_DISABLED=1` inside a test where needed.
 - Outbound HTTP is replaced by a fake user agent (`$t->app->ua(FakeUA->new)`) so nothing reaches the network.
 - To test signed inbox requests, build the request with an **absolute URL** before calling `sign_request` (the signature covers the `Host` header, which must already be known):
 
@@ -701,6 +882,7 @@ $t->ua->start($tx);
 ```
 
 - Activities that cause outgoing traffic are **queued**, so assert on the `deliveries` table (inbox URL, activity type, attempts) rather than expecting an immediate request.
+- The cleanup test (`t/47_cleanup.t`) runs `script/cleanup` as a child process. The script is a dry run unless `--apply` is given and only touches files and folders older than 24 hours, so the test backdates its artifacts with `utime` (two days) before running it.
 
 ---
 
@@ -741,12 +923,19 @@ A user's actor key rotation is handled by refetching: servers that fail to verif
 
 | Symptom | Likely cause and fix |
 |---|---|
+| `FEDIVID_DATABASE_URL is not set` | The app is configured only from the environment. Start it through `script/instance run NAME`, or export the variables from the instance env file. |
+| `FEDIVID_SESSION_SECRET is required in production` / `FEDIVID_ADMIN_SECRET is required in production` | Set them in the instance env file (`instance create` generates both). |
+| Test: `POST /api/users` returns `403` | The admin secret is not set in the test environment. Make sure the test does `use TestDB` (it sets `FEDIVID_ADMIN_SECRET=test-admin-token`). |
 | `"X" is not exported by the FediVid::Signature module` | A file expects a newer `Signature.pm`. Deploy the matching version; it must export `sign_request`, `verify_request`, `verify_digest`, `signature_key_id`. |
 | `Statement unlikely to be reached ... exec()` | A Perl warning: code follows an `exec`. Write `exec(@cmd) or do { warn ...; POSIX::_exit(127) };`. |
 | Test: signed request returns `401` and `invalid_signature` | The request was signed with a relative URL, so the `Host` header was empty at signing time. Sign an absolute URL. |
 | Test: outbox is empty after a Follow | By design: the `Accept` is queued in `deliveries`, not published in the outbox. |
-| `session_secret ... must be set in production` | Set `FEDIVID_SESSION_SECRET` in the instance env file. |
+| `Unknown option: dry-run` from `cleanup` | There is no such flag. `cleanup` is a dry run by default; add `--apply` to delete. |
+| `cleanup` finds nothing to delete | It only touches files and folders older than 24 hours (`--min-age-hours`). |
 | Everyone logged out after an update | `FEDIVID_SESSION_SECRET` changed, or the env file was regenerated with `--force`. |
+| Two production instances fight over the server | They share a port or a PID file. Give each its own `FEDIVID_LISTEN` and `FEDIVID_PID_FILE`. |
+| `Unknown theme "x"` when building the frontend | Use `standard` or `geek` in `theme.config.json` or `FV_THEME`. |
+| Light mode looks half dark | A component still uses hardcoded dark colors. Switch it to the `--fv-*` variables or the matching Tailwind utilities. |
 | Remote servers cannot find or follow your users | Domain/scheme mismatch (`FEDIVID_DOMAIN`, `FEDIVID_BASE_URL`), TLS not valid, or `/.well-known/webfinger` blocked by the proxy. Test the three `curl` commands in 8.4 from outside. |
 | Mastodon shows your users but no videos or comments | Deliveries failing: check `/api/admin/failures` and the delivery worker log. A server that is down is retried 5 times over several minutes only. |
 | Videos stay `pending` | The transcode worker is not running. Start `perl script/workers NAME` or check the service. |
@@ -755,6 +944,12 @@ A user's actor key rotation is handled by refetching: servers that fail to verif
 | `instances/NAME.env: ignored (not KEY=value)` | A line in the env file is malformed (for example pasted markdown). Remove it. |
 | morbo restarts on every upload | Only happens when something other than `instance run` starts morbo with the default watch directory. Use `perl script/instance run NAME`. |
 | WebSocket closes with 4403 / 4401 | Origin not allowed (set `FEDIVID_WS_ALLOWED_ORIGINS` for dev servers) or not logged in. |
+| Docker: build fails at `carton install --deployment` | `cpanfile.snapshot` is missing or out of date. Run `carton install` locally, commit the snapshot and rebuild. |
+| Docker: build fails at `npm ci` | `frontend/package-lock.json` is missing or does not match `package.json`. |
+| Docker: `web` cannot connect to the database after `--force` | The new password does not match the existing `db` volume. Run `docker compose down -v` (deletes data) and start again. |
+| Docker: the site opens but shows the old theme | The theme is baked into the image. Edit `FV_THEME` in `docker-compose.yml` and run `docker compose up -d --build`. |
+| Docker: `Permission denied` reading the env file | The `NAME.docker/` folder or its files had their permissions changed. Keep the folder 700 and the files 644. |
+| Docker: `web` restarts with "Hypnotoad server already running" | The PID file survived in the container's filesystem. The generated compose file puts `/tmp` on a tmpfs to prevent this; keep the `tmpfs` entry. |
 
 ---
 
@@ -766,6 +961,9 @@ A user's actor key rotation is handled by refetching: servers that fail to verif
 - No moderation tooling (reports, domain blocks) and no email.
 - The remote poster worker guesses thumbnail URLs from conventions; remotes that use other layouts show a placeholder.
 - Redis is accepted in configuration but not used by the features described here.
+- The frontend theme is fixed per build, not per instance or per user.
+- A generated Docker setup is one instance per Compose project (its own database, volumes and port). Several instances need several `docker` runs.
+- Pages with their own hardcoded colors do not follow the light/dark and theme variables until they are moved to the `--fv-*` tokens.
 
 ---
 
@@ -785,3 +983,4 @@ A user's actor key rotation is handled by refetching: servers that fail to verif
 | Lease | A temporary claim on a queue row that expires if the worker dies. |
 | Hypnotoad / morbo | Mojolicious production server / development server with auto-reload. |
 | Boost | Sharing someone else's video to your followers (`Announce`). |
+| Design token | A named CSS variable (`--fv-*`) for a color or shadow that changes with light/dark mode and theme. |

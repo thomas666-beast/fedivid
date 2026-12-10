@@ -1,0 +1,175 @@
+/* ============================================================
+   FediVid "geek" theme: terminal look.
+   Loaded after style.css; overrides tokens, then adds details.
+   ============================================================ */
+
+html {
+    --fv-mono: "JetBrains Mono Variable", "JetBrains Mono", "Fira Code", "SF Mono",
+               ui-monospace, Menlo, Consolas, monospace;
+    --font-sans: var(--fv-mono);
+    font-size: 15px;
+}
+
+/* ---- Dark: phosphor green on near-black ---- */
+html {
+    --fv-page:         #050807;
+    --fv-surface:      #0a0f0c;
+    --fv-elevated:     #0e1511;
+    --fv-hover:        #14201a;
+    --fv-line:         #1a2b21;
+    --fv-line-strong:  #2a4a37;
+    --fv-ink:          #d7ffe6;
+    --fv-ink-muted:    #7fb494;
+    --fv-ink-dim:      #4f7a60;
+
+    --fv-brand:        #00ff9c;
+    --fv-brand-hover:  #5dffbf;
+    --fv-brand-text:   #00ff9c;
+    --fv-ok:           #39ff88;
+    --fv-warn:         #ffb000;
+    --fv-bad:          #ff4d6d;
+
+    --fv-bar:          rgba(5, 8, 7, 0.88);
+    --fv-pop-shadow:   0 0 0 1px #2a4a37, 0 12px 32px rgba(0, 0, 0, 0.6);
+    --fv-brand-glow:   rgba(0, 255, 156, 0.28);
+}
+
+/* ---- Light: paper terminal ---- */
+html:not(.dark) {
+    --fv-page:         #f4f1e8;
+    --fv-surface:      #fbf9f1;
+    --fv-elevated:     #ffffff;
+    --fv-hover:        #ebe7d8;
+    --fv-line:         #d6d1bd;
+    --fv-line-strong:  #bdb79e;
+    --fv-ink:          #1c2b22;
+    --fv-ink-muted:    #4d6155;
+    --fv-ink-dim:      #7a8a7f;
+
+    --fv-brand:        #0a8f5a;
+    --fv-brand-hover:  #087a4c;
+    --fv-brand-text:   #0a7a4e;
+    --fv-ok:           #0f7a3d;
+    --fv-warn:         #a85d00;
+    --fv-bad:          #c2263f;
+
+    --fv-bar:          rgba(251, 249, 241, 0.9);
+    --fv-pop-shadow:   0 0 0 1px #bdb79e, 0 12px 28px rgba(40, 40, 20, 0.15);
+    --fv-brand-glow:   rgba(10, 143, 90, 0.2);
+}
+
+/* ---- Base ---- */
+body {
+    font-family: var(--fv-mono);
+    letter-spacing: 0;
+    font-feature-settings: "calt" 1, "liga" 1;   /* code ligatures where the font has them */
+}
+* { scrollbar-width: thin; }
+input, textarea, select { caret-color: var(--fv-brand); }
+
+/* Dot-grid backdrop, dark only */
+html.dark body {
+    background-image: radial-gradient(circle at 1px 1px, rgba(0, 255, 156, 0.07) 1px, transparent 0);
+    background-size: 24px 24px;
+}
+
+/* CRT scanlines, dark only. Delete this block to switch them off. */
+html.dark body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 100;
+    background: repeating-linear-gradient(
+        to bottom, transparent 0, transparent 2px, rgba(0, 0, 0, 0.22) 3px);
+    opacity: 0.3;
+}
+
+/* ---- Headings read like markdown ---- */
+.main h1, .main h2, .main h3 { font-family: var(--fv-mono); letter-spacing: -0.02em; }
+.main h1::before { content: "# ";   color: var(--fv-brand); }
+.main h2::before { content: "## ";  color: var(--fv-brand); opacity: 0.8; }
+.main h3::before { content: "### "; color: var(--fv-brand); opacity: 0.6; }
+
+/* ---- Sharp corners everywhere ---- */
+input:not([type="checkbox"]):not([type="radio"]),
+textarea, select,
+.btn, .rss-btn, .card, .empty, .badge,
+input[type="file"]::file-selector-button { border-radius: 4px; }
+
+.card, .empty { border-radius: 6px; }
+
+/* ---- Buttons ---- */
+.btn { text-transform: lowercase; }
+html.dark .btn-primary { color: #03140b; }
+.btn-primary { box-shadow: 0 0 16px var(--fv-brand-glow); }
+.btn-primary:hover:not(:disabled) { box-shadow: 0 0 22px var(--fv-brand-glow); }
+
+/* ---- Cards glow on hover instead of lifting ---- */
+.card:hover { border-color: var(--fv-brand); box-shadow: 0 0 0 1px var(--fv-brand-glow); }
+.card-lift:hover { transform: none; box-shadow: 0 0 0 1px var(--fv-brand), 0 0 24px var(--fv-brand-glow); }
+
+/* ---- Inputs ---- */
+input:not([type="checkbox"]):not([type="radio"]):focus,
+textarea:focus, select:focus {
+    box-shadow: 0 0 0 1px var(--fv-brand), 0 0 14px var(--fv-brand-glow);
+}
+.label-text { letter-spacing: 0.12em; }
+.label-text::before { content: "$ "; color: var(--fv-brand); }
+
+/* ---- Badges look like [tags] ---- */
+.badge { text-transform: lowercase; letter-spacing: 0; font-weight: 600; }
+.badge::before { content: "["; opacity: 0.6; }
+.badge::after  { content: "]"; opacity: 0.6; }
+
+/* ---- Loading and skeleton ---- */
+.loading::after { content: "_"; animation: fv-blink 1s steps(1) infinite; color: var(--fv-brand); }
+.skeleton { border-radius: 4px; }
+
+@keyframes fv-blink { 50% { opacity: 0; } }
+
+/* ---- Helpers ---- */
+.prompt::before { content: "$ "; color: var(--fv-brand); }
+kbd {
+    padding: 0.1rem 0.4rem;
+    border: 1px solid var(--fv-line-strong);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    background: var(--fv-elevated);
+    font-family: var(--fv-mono);
+    font-size: 0.8em;
+}
+
+/* ---- Top bar (App.vue). Selectors are prefixed to beat its scoped CSS. ---- */
+html .topbar { border-bottom-color: var(--fv-line-strong); }
+
+html .topbar .brand-mark {
+    background: transparent;
+    color: var(--fv-brand);
+    border: 1px solid var(--fv-brand);
+    border-radius: 4px;
+    box-shadow: 0 0 12px var(--fv-brand-glow);
+}
+html .topbar .brand-name { font-weight: 700; letter-spacing: 0; }
+html .topbar .brand-name::before { content: "~/"; color: var(--fv-brand); margin-right: 0.15em; }
+html .topbar .brand-name::after  {
+    content: "_";
+    color: var(--fv-brand);
+    animation: fv-blink 1s steps(1) infinite;
+}
+html.dark .topbar .brand-name { text-shadow: 0 0 12px var(--fv-brand-glow); }
+
+html .topbar .nav-link { border-radius: 4px; text-transform: lowercase; }
+html .topbar .nav-link.active {
+    background: transparent;
+    color: var(--fv-brand);
+    box-shadow: inset 0 -2px 0 var(--fv-brand);
+    border-radius: 4px 4px 0 0;
+}
+html .topbar .icon-btn,
+html .topbar .user-chip,
+html .topbar .user-menu,
+html .topbar .user-menu-item { border-radius: 4px; }
+html .topbar .user-chip { border-color: var(--fv-line-strong); }
+
+html .mobile-nav .mobile-link { text-transform: lowercase; }

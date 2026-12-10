@@ -2,10 +2,12 @@
 # FediVid instance manager.
 #
 #   perl script/instance create NAME [options]   create an instance (env, database, folders, migrations)
+#   perl script/instance docker NAME [options]   write a Docker Compose setup (db, web, workers, theme)
 #   perl script/instance run    NAME             run the web server (dev: morbo, prod: hypnotoad)
 #   perl script/instance stop   NAME             stop a production web server
 #   perl script/instance reload NAME             zero-downtime restart of a production web server
 #   perl script/instance seed   NAME [seed.pl options]
+#   perl script/instance user   NAME USERNAME    create a user in an instance
 #   perl script/instance list
 #   perl script/instance help
 use strict;
@@ -39,10 +41,12 @@ use POSIX ();
 
 my %commands = (
     create => \&cmd_create,
+    docker => \&cmd_docker,
     run    => \&cmd_run,
     stop   => \&cmd_stop,
     reload => \&cmd_reload,
     seed   => \&cmd_seed,
+    user   => \&cmd_user,
     list   => \&cmd_list,
     help   => sub { usage(0) },
 );
@@ -326,6 +330,12 @@ sub next_free_port () {
         while (my $l = <$fh>) { $used{$1} = 1 if $l =~ /^FEDIVID_LISTEN=.*:(\d+)/ }
         close $fh;
     }
+    # Docker instances publish their host port in the compose file.
+    for my $f (glob "$DIR/*.docker/docker-compose.yml") {
+        open my $fh, '<', $f or next;
+        while (my $l = <$fh>) { $used{$1} = 1 if $l =~ /"[\d.]+:(\d+):3000"/ }
+        close $fh;
+    }
     my $p = 3000;
     $p++ while $used{$p};
     return $p;
@@ -543,7 +553,272 @@ TXT
 
 
 # =========================================================================
-# run / stop / reload / seed / list
+# docker
+# =========================================================================
+
+
+sub themes_available () {
+    my @t = sort map { m{([^/]+)\.css\z} ? $1 : () } glob "$ROOT/frontend/src/themes/*.css";
+    return @t ? @t : ('standard');
+}
+
+
+sub default_theme () {
+    if (open my $fh, '<', "$ROOT/frontend/theme.config.json") {
+        local $/;
+        my $json = <$fh>;
+        return $1 if defined $json && $json =~ /"theme"\s*:\s*"([a-z0-9_-]+)"/;
+    }
+    return 'standard';
+}
+
+
+sub cmd_docker (@args) {
+    my %o = (env => 'dev', bind => '127.0.0.1', root => '/data', db_host => 'db', db_port => 5432);
+
+
+    GetOptionsFromArray(\@args, \%o,
+        'env=s', 'domain=s', 'port=i', 'theme=s', 'bind=s',
+        'title=s', 'description=s', 'contact=s', 'rules=s', 'categories=s', 'banner=s',
+        'signup=i', 'workers=i',
+        'db_name|db-name=s', 'db_user|db-user=s', 'db_pass|db-pass=s',
+        'admin_secret|admin-secret=s',
+        'up', 'force', 'dry_run|dry-run', 'help|h',
+    ) or usage(1);
+
+
+    usage(0) if $o{help};
+    my $name = shift @args;
+    usage(1) unless defined $name;
+    die "unexpected arguments: @args\n" if @args;
+
+
+    check_name($name);
+    die "--env must be dev or prod\n" unless $o{env} =~ /\A(?:dev|prod)\z/;
+    my $prod = $o{env} eq 'prod';
+    die "--domain is required for --env prod\n" if $prod && !length($o{domain} // '');
+    die "invalid --domain\n"
+        if defined $o{domain} && $o{domain} !~ /\A[A-Za-z0-9.-]+(?::\d+)?\z/;
+    die "--workers needs a number above 0\n" if defined $o{workers} && $o{workers} < 1;
+    die "invalid --bind\n" unless $o{bind} =~ /\A[0-9.]+\z/;
+
+
+    my $theme = $o{theme} // default_theme();
+    die "unknown theme '$theme' (available: " . join(', ', themes_available()) . ")\n"
+        unless grep { $_ eq $theme } themes_available();
+
+
+    $o{db_pass} //= rand_hex(16);
+    my $cfg = build_config($name, \%o);
+
+
+    # Container values: fixed paths and listen address inside the container.
+    my %fixed = (
+        FEDIVID_LISTEN           => 'http://0.0.0.0:3000',
+        FEDIVID_UPLOAD_DIR       => '/data/uploads',
+        FEDIVID_INSTANCE_KEY_DIR => '/data/keys',
+        FEDIVID_PID_FILE         => '/tmp/hypnotoad.pid',
+    );
+    for my $e (@{ $cfg->{env} }) { $e->[1] = $fixed{ $e->[0] } if exists $fixed{ $e->[0] } }
+
+
+    my $dir = "$DIR/$name.docker";
+
+
+    if ($o{dry_run}) {
+        print "DRY RUN: nothing will be written.\n\n";
+        print "folder: $dir\ntheme:  $theme\nport:   $o{bind}:$cfg->{port} -> 3000\n\n";
+        print "$name.env:\n", mask(render_env($cfg)), "\n";
+        return;
+    }
+
+
+    if (-e "$dir/docker-compose.yml" && !$o{force}) {
+        die "$dir already exists. Use --force to replace it. A new database password will not match an "
+          . "existing database volume: run 'docker compose down -v' first (this DELETES its data).\n"
+          . "To change only the theme, edit FV_THEME in docker-compose.yml and run 'docker compose up -d --build'.\n";
+    }
+
+
+    make_path($dir, { mode => 0700 });
+    chmod 0700, $dir;
+    unlink glob "$dir/*" if $o{force};
+
+
+    # 0644 inside a 0700 folder: the container user (another uid) must read the mounted env file.
+    write_file("$dir/$name.env", render_env($cfg), 0644);
+    write_file("$dir/db.env",
+        "POSTGRES_USER=$cfg->{db_user}\nPOSTGRES_PASSWORD=$cfg->{db_pass}\nPOSTGRES_DB=$cfg->{db_name}\n", 0644);
+
+
+    my %v = (NAME => $name, ROOT => $ROOT, DIR => $dir, THEME => $theme, BIND => $o{bind}, PORT => $cfg->{port});
+    write_file("$dir/Dockerfile",               fill(docker_dockerfile(), %v), 0644);
+    write_file("$dir/Dockerfile.dockerignore",  docker_ignore(),               0644);
+    write_file("$dir/docker-compose.yml",       fill(docker_compose(),   %v),  0644);
+
+    my $root_ignore = "$ROOT/.dockerignore";
+    unless (-e $root_ignore) {
+        write_file($root_ignore, docker_ignore(), 0644);
+        step("wrote $root_ignore (needed when BuildKit is not installed)");
+    }
+
+    step("wrote Docker files to $dir (theme: $theme)");
+
+
+    print <<"TXT";
+
+
+Instance '$name' (Docker, $o{env}) will be at $cfg->{base_url}
+Published on $o{bind}:$cfg->{port} (put nginx or Caddy with TLS in front for production).
+
+
+  cd $dir
+  docker compose up -d --build
+  docker compose run --rm web perl script/instance user $name YOURNAME
+  docker compose logs -f
+
+
+Admin token: FEDIVID_ADMIN_SECRET in $dir/$name.env
+TXT
+
+
+    if ($o{up}) {
+        my $rc = system('docker', 'compose', '-f', "$dir/docker-compose.yml", 'up', '-d', '--build');
+        die "docker compose failed\n" if $rc != 0;
+    }
+}
+
+
+sub docker_dockerfile () {
+    return <<'DOCKER';
+# syntax=docker/dockerfile:1
+
+
+ARG PERL_IMAGE=perl:5.44-trixie
+
+
+FROM node:22-bookworm-slim AS frontend
+ARG FV_THEME=standard
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci
+COPY frontend/ ./
+RUN FV_THEME="$FV_THEME" npm run build
+
+
+FROM ${PERL_IMAGE}
+RUN perl -e 'exit($] >= 5.044 ? 0 : 1)' \
+ || { echo "Perl 5.44 or newer is required, got:"; perl -v; exit 1; }
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg libssl-dev libpq-dev curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && cpanm --notest Carton
+WORKDIR /app
+COPY cpanfile cpanfile.snapshot ./
+RUN PERL_CPANM_OPT="--notest" carton install --deployment
+COPY . .
+COPY --from=frontend /src/frontend/dist frontend/dist
+RUN useradd --system --uid 10001 --home-dir /app fedivid \
+ && mkdir -p /data/uploads /data/keys /app/instances \
+ && chown -R fedivid:fedivid /data
+ENV PATH=/app/local/bin:$PATH PERL5LIB=/app/local/lib/perl5 MOJO_HOME=/app
+USER fedivid
+EXPOSE 3000
+DOCKER
+}
+
+
+sub docker_ignore () {
+    return <<'IGN';
+.git
+instances
+local
+uploads
+frontend/node_modules
+frontend/dist
+t
+IGN
+}
+
+
+sub docker_compose () {
+    return <<'YAML';
+name: fedivid-@@NAME@@
+
+
+x-app: &app
+  image: fedivid-@@NAME@@:latest
+  build:
+    context: @@ROOT@@
+    dockerfile: @@DIR@@/Dockerfile
+    args:
+      FV_THEME: @@THEME@@
+      PERL_IMAGE: perl:5.44-trixie
+  init: true
+  restart: unless-stopped
+  volumes:
+    - data:/data
+    - ./@@NAME@@.env:/app/instances/@@NAME@@.env:ro
+
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: db.env
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["perl", "script/migrate", "@@NAME@@"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+
+  web:
+    <<: *app
+    command: ["perl", "script/instance", "run", "@@NAME@@"]
+    ports:
+      - "@@BIND@@:@@PORT@@:3000"
+    tmpfs:
+      - /tmp
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+
+  workers:
+    <<: *app
+    command: ["perl", "script/workers", "@@NAME@@"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+
+volumes:
+  db:
+  data:
+YAML
+}
+
+
+# =========================================================================
+# run / stop / reload / seed / user / list
 # =========================================================================
 
 
@@ -624,6 +899,19 @@ sub cmd_seed ($name = undef, @args) {
 }
 
 
+sub cmd_user ($name = undef, $username = undef, @args) {
+    my $password;
+    GetOptionsFromArray(\@args, 'password=s' => \$password) or usage(1);
+    die "usage: perl script/instance user NAME USERNAME [--password P]\n" unless defined $username;
+    die "invalid username (use 3-30 letters, digits or _)\n" unless $username =~ /\A[A-Za-z0-9_]{3,30}\z/;
+    load_instance($name);
+    require FediVid;
+    my $app = FediVid->new;
+    my $pw  = create_user($app, $username, $password);
+    print "user $username created, password: $pw  (shown once)\n" if defined $pw;
+}
+
+
 sub cmd_list () {
     my @files = sort glob "$DIR/*.env";
     unless (@files) { print "No instances in $DIR\n"; return }
@@ -645,11 +933,14 @@ Usage: perl script/instance COMMAND NAME [options]
 
 Commands:
   create NAME   create an instance: env file, database, folders, migrations
+  docker NAME   write a Docker Compose setup (db, web, workers, theme) into instances/NAME.docker/
   run NAME      run the web server (dev: morbo with reload, prod: hypnotoad)
   stop NAME     stop a production web server
   reload NAME   zero-downtime restart of a production web server
   seed NAME     fill a dev instance with test data (options go to seed.pl:
                 --users N, --password P, --reset)
+  user NAME U   create user U in an instance [--password P]
+                (inside Docker: docker compose run --rm web perl script/instance user NAME U)
   list          list instances
 
 
@@ -683,9 +974,19 @@ Other:
   --dry-run             show what would happen, write nothing
 
 
+docker options:
+  --env dev|prod  --domain HOST  --port N (host port)  --bind IP (default 127.0.0.1)
+  --theme NAME          frontend theme (default: frontend/theme.config.json, else standard)
+  --workers N  --signup 0|1  --title/--description/--contact/--rules/--categories/--banner
+  --db-name --db-user --db-pass   --admin-secret TOKEN
+  --up                  run "docker compose up -d --build" when done
+  --force  --dry-run    (--force creates new secrets; run "docker compose down -v" first)
+
+
 Examples:
   perl script/instance create local --user james --run
   perl script/instance create video --env prod --domain video.example.org --user james
+  perl script/instance docker video --env prod --domain video.example.org --theme geek --up
   perl script/instance seed local --users 200
 USAGE
     exit $code;
